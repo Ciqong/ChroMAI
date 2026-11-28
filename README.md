@@ -2,6 +2,9 @@
 
 **ChroMAI** 是基于 **Composer v2（`chart_composer_v2`）** 连续事件流架构的 maimai DX 谱面生成与训练工具。直接从音乐音频续写完整 Simai 谱面（`maidata.txt`），支持自动变速识别与节拍校准、拍内声学起音参考、实时物理无理（Muri）检查与回退修复，并内置网页端谱面预览播放器。
 
+> [!TIP]
+> **下载模型权重**　Kaleidoscope Trial 是基于 ChroMAI 的舞萌 DX 自制谱面生成模型。下载 `Kaleidoscope_Trial.pt` 后，在「生成谱面」页选为 Composer v2 模型 checkpoint。[Hugging Face 模型卡](https://huggingface.co/baiqieji/kaleidoscope_trail) · [直接下载权重（约 795 MB）](https://huggingface.co/baiqieji/kaleidoscope_trail/resolve/main/Kaleidoscope_Trial.pt?download=true)
+
 [Composer v2 架构说明：时间表示、训练与连续事件生成](docs/explanations/CHROMAI_COMPOSER_V2_ARCHITECTURE_AND_TIMING_ZH.md)
 
 [近期更新 · 盘面走势、Slide 轨迹与局部变速](docs/explanations/COMPOSER_V2_GEOMETRY_AND_TIMING_ZH.md)
