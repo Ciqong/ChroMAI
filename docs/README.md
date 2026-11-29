@@ -1,5 +1,6 @@
 # ChroMAI 使用说明导航
 
+- [自回归音游谱面生成避坑指南](explanations/AUTOREGRESSIVE_CHART_GENERATION_PITFALLS_ZH.md) 面向开发者，用实谱与对照实验排查配置复读、分段接缝、MERT 拍内采音模糊、密度标签错误和未来谱面信息泄漏。
 - [Composer v2 架构、训练与连续事件生成](explanations/CHROMAI_COMPOSER_V2_ARCHITECTURE_AND_TIMING_ZH.md)
 - [ChroMAI 原理与技术（早期版本）](explanations/CHROMAI_PRINCIPLES_AND_TECHNOLOGY_ZH.md)
 - [ChroMAI 与 Gemai 的设计对照](explanations/CHROMAI_GEMAI_DESIGN_COMPARISON_ZH.md)

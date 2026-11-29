@@ -9,6 +9,8 @@
 
 [Composer v2 架构说明：时间表示、训练与连续事件生成](docs/explanations/CHROMAI_COMPOSER_V2_ARCHITECTURE_AND_TIMING_ZH.md)
 
+[自回归音游谱面生成避坑指南](docs/explanations/AUTOREGRESSIVE_CHART_GENERATION_PITFALLS_ZH.md) · 从 Event 系列到 Composer v2 的实际故障与排查方法
+
 [近期更新 · 盘面走势、Slide 轨迹与局部变速](docs/explanations/COMPOSER_V2_GEOMETRY_AND_TIMING_ZH.md)
 
 [查看乐句手顺与启用下一组动作预判（实验）](docs/explanations/COMPOSER_V2_HAND_PLAN_ZH.md)
