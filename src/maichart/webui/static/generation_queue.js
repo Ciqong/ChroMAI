@@ -18,6 +18,7 @@
       self_refine:"v2GenerateSelfRefine", configuration_recovery:"v2GenerateConfigurationRecovery", intent_mode:"v2GenerateIntentMode",
       reference_selection:"v2GenerateReferenceSelection", reference_strength:"v2GenerateReferenceStrength",
       recent_configuration_strength:"v2GenerateRecentConfigurationStrength", eos_suppression:"v2GenerateEosSuppression",
+      recover_music_gaps:"v2GenerateRecoverMusicGaps",
     },
     "节拍与检查": {
       tempo_detection:"v2GenerateTempoDetection", tempo_octave_policy:"v2GenerateTempoOctavePolicy", downbeat_alignment:"v2GenerateDownbeatAlignment",

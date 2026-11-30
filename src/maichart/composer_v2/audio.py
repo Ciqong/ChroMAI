@@ -540,6 +540,15 @@ class AudioFeatureStore:
             if features is not None:
                 self.cache_hits += 1
                 return features
+        from maichart.training.reviewed_generation import library_file_lock
+        with library_file_lock(directory.parent / '.build-locks' / directory.name):
+            if directory.is_dir():
+                features = self._mapped(directory, identity)
+                self.cache_hits += 1
+                return features
+            return self._build_bank(source, identity, directory)
+
+    def _build_bank(self, source, identity, directory):
         import torch
         import torchaudio
         from maichart.form.waveform_cache import mapped_waveform

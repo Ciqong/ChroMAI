@@ -14,7 +14,7 @@ import torch
 
 from maichart.event_timing import EventPoint, EventTempo
 from maichart.tempo_clock import TempoClock
-from maichart.generation.event_compile import compile_event_points
+from maichart.generation.event_compile import write_playable_chart
 from maichart.composer.guard import EventGuard
 from .checkpoint import read, inspect_payload
 from .codec import ComponentCodec
@@ -35,6 +35,8 @@ def parser():
     result.add_argument('--bpm', type=float, default=None, help='Omit to detect tempo changes automatically; use --tempo-map for an explicit clock')
     result.add_argument('--first', type=float, default=None, help='Omit to detect beat phase; explicit zero is preserved')
     result.add_argument('--level', type=float, default=13.)
+    result.add_argument('--recover-music-gaps', action='store_true',
+        help='Resample an interior timing jump across sustained musical activity')
     result.add_argument('--eos-suppression', action='store_true',
                         help='Reduce premature EOS on continuous-event checkpoints and fade the bias near the audio end')
     result.add_argument('--no-hand-memory-feedback',action='store_true',
@@ -128,18 +130,27 @@ def parser():
     return result
 
 
+@lru_cache(maxsize=256)
+def _choice_ids(device, choices):
+    return torch.tensor(choices, dtype=torch.long, device=device)
+
+
 def _sample(logits, allowed, generator, temperature, top_p):
-    allowed = sorted(set(allowed))
+    allowed = tuple(sorted(set(allowed)))
     if not allowed:
         raise ValueError('Component grammar has no legal continuation')
     if len(allowed) == 1:
         return allowed[0]
-    allowed = torch.as_tensor(allowed, dtype=torch.long, device=logits.device)
+    allowed = _choice_ids(logits.device, allowed)
     values = logits.index_select(0,allowed).float()
-    if not torch.isfinite(values).all():
-        raise ValueError('Nonfinite component logits')
+    valid = torch.isfinite(values).all()
     if temperature == 0:
-        return int(allowed.gather(0,values.argmax().reshape(1)).item())
+        token = int(torch.where(valid, allowed.gather(0,values.argmax().reshape(1)), -1).item())
+        if token >= 0:
+            return token
+        raise ValueError('Nonfinite component logits')
+    if not valid:
+        raise ValueError('Nonfinite component logits')
     probabilities = torch.softmax(values / temperature, dim=-1)
     probabilities, order = torch.sort(probabilities, descending=True)
     keep = probabilities.cumsum(-1) - probabilities < top_p
@@ -441,6 +452,8 @@ def generate(args, *, model_override=None, payload_override=None, audio_store_ov
     config = ComposerV2Config.from_dict(inspected['model_config'])
     if getattr(args,'eos_suppression',False) and config.sequence_policy!='continuous_events_v1':
         raise ValueError('提前结束抑制仅适用于连续事件检查点')
+    if getattr(args,'recover_music_gaps',False) and config.sequence_policy!='continuous_events_v1':
+        raise ValueError('修复曲中长空白仅适用于连续事件检查点')
     if getattr(args,'radar_style_guidance',False):
         from .condition_guidance import validate as validate_guidance
         validate_guidance(True,config.sequence_policy,config.condition_policy)
@@ -609,13 +622,10 @@ def generate(args, *, model_override=None, payload_override=None, audio_store_ov
         difficulty=difficulty,
         default_designer='Composer v2',
     )
-    text, _ = compile_event_points(points, tempo_changes=output_tempo, bpm=bpm,
+    output = write_playable_chart(args.output, points, tempo_changes=output_tempo, bpm=bpm,
         first=first, end_beat=export_end, title=chart_meta['title'],
         artist=chart_meta['artist'], designer=chart_meta['designer'],
         difficulty=chart_meta['difficulty'], level=chart_meta['level_label'], strict_notes=False, explicit_taps=True)
-    output = Path(args.output).resolve()
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(text, encoding='utf-8')
     metadata = dict(family='chart_composer_v2', checkpoint=str(Path(args.checkpoint).resolve()),
         checkpoint_info=checkpoint_info,cpu_runtime=args.cpu_runtime,
         acceleration=getattr(getattr(model,'_decoder_runtime',None),'report',None),

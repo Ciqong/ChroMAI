@@ -104,6 +104,8 @@ def replace_keys(model, batch, cache):
             probe[name] = batch[name].index_select(0, selected)
 
     memory = dict(cache)
+    if cache.get('intent_plan') is not None:
+        memory['intent_plan'] = cache['intent_plan'].execution_rows(selected)
     for name in ('condition', 'curve_context', 'song', 'song_beats', 'song_mask'):
         if name in cache:
             memory[name] = cache[name].index_select(0, selected)

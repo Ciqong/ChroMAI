@@ -43,6 +43,14 @@ class IntentPlan:
     teacher_used: torch.Tensor | None = None
     execution_max: torch.Tensor | None = None
 
+    def execution_rows(self, rows):
+        # Replay uses the original draw and its evidence. The auxiliary teacher
+        # and diagnostics belong to the full training batch.
+        names = ('frames', 'beats', 'counts', 'variant', 'selected', 'selection_evidence',
+                 'probabilities', 'available')
+        return replace(self, **{name: getattr(self, name).index_select(0, rows) for name in names},
+                       teacher=None, teacher_used=None, diagnostics=None, execution_max=None)
+
     def record_execution(self, residual, strength):
         if self.execution_max is not None:
             with torch.no_grad():

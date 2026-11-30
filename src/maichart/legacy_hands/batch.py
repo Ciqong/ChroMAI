@@ -26,9 +26,7 @@ _FIRST_RELEASE_CACHE_IDS = {
 def source_bytes(path):
     """Hash Python and JSON sources the same after a Git LF or CRLF checkout."""
     return path.read_bytes().replace(b'\r\n', b'\n')
-def solver_revision(sweep_style='continuous'):
-    if sweep_style not in SWEEP_STYLES:
-        raise ValueError('未知的扫键手顺偏好')
+def solver_source_signature():
     package = Path(__file__).resolve().parent
     root = package.parent
     files = [package / name for name in ('prediction.py', 'annotation.py', 'rim_stroke.py', 'tail_touch.py', 'player_motion.py', 'player_geometry.py',
@@ -39,13 +37,25 @@ def solver_revision(sweep_style='continuous'):
         'generation/simai_compile.py', 'generation/muri/reference/provenance.json',
     ))
     files.extend((root / 'generation/muri').glob('*.py'))
-    digest = hashlib.sha256(repr(('batch-v1', sweep_style, sys.implementation.cache_tag,
-                                  sys.platform, platform.machine())).encode())
+    signature = bytearray()
     for file in sorted(files):
-        digest.update(file.relative_to(root).as_posix().encode())
-        digest.update(hashlib.sha256(source_bytes(file)).digest())
+        signature.extend(file.relative_to(root).as_posix().encode())
+        signature.extend(hashlib.sha256(source_bytes(file)).digest())
+    return signature
+
+
+def revision_for_runtime(signature, sweep_style, runtime):
+    digest = hashlib.sha256(repr(('batch-v1', sweep_style, *runtime)).encode())
+    digest.update(signature)
     canonical = digest.hexdigest()
     return _FIRST_RELEASE_CACHE_IDS.get(canonical, canonical)
+
+
+def solver_revision(sweep_style='continuous'):
+    if sweep_style not in SWEEP_STYLES:
+        raise ValueError('未知的扫键手顺偏好')
+    return revision_for_runtime(solver_source_signature(), sweep_style,
+                                (sys.implementation.cache_tag, sys.platform, platform.machine()))
 
 
 def calculate(data, slot, mode, sweep_style='continuous'):

@@ -156,9 +156,23 @@ class TaskState:
                 except (OSError, ValueError):
                     self._handle = None  # disk problem: keep the run, lose the file
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, summary=False) -> dict[str, Any]:
         with self.lock:
             result = dict(self.result)
+            report = result.get('composer_v2_report')
+            if summary and isinstance(report, dict):
+                fields = ('timing', 'seed', 'candidates', 'sampling_policy', 'recovery_budget_scope',
+                          'recovery_budget', 'rollback_windows', 'accepted_with_conflicts_count', 'conflict_report')
+                brief = {k: report[k] for k in fields if k in report}
+                for key, names in (('phrase_search', ('ranking_policy', 'rank_policy')),
+                                   ('phrase_intent', ('status', 'requested', 'max_logit_shift')),
+                                   ('music_gap_recovery', ('count',)),
+                                   ('rhythm_structure', ('context_refreshes', 'refreshes_with_reference', 'mean_reference_score'))):
+                    if isinstance(report.get(key), dict):
+                        brief[key] = {k: report[key][k] for k in names if k in report[key]}
+                for key in ('rollbacks', 'duration_repairs'):
+                    brief[key + '_count'] = len(report.get(key) or ())
+                result['composer_v2_report'] = brief
             if self.kind == 'composer_v2_generate' and self.status == 'running':
                 from maichart.composer_v2.generation_progress import suspected_stalls
                 result['composer_v2_generation_stalls'] = suspected_stalls(result)
@@ -255,6 +269,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
         if parsed.path.startswith('/miaview/') or parsed.path.startswith('/api/preview/'):
             return self._chart_preview(parsed)
         if parsed.path == "/api/status":
+            summary = parse_qs(parsed.query).get('summary') == ['1']
             return self._json_response(
                 {
                     "workspace": str(WEBUI_ROOT),
@@ -323,6 +338,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
                                               "composer_v2_phrase_intent": True,
                                               "composer_v2_radar_style_guidance": True,
                                               "composer_v2_eos_suppression": True,
+                                              "composer_v2_music_gap_recovery": True,
                                               "composer_v2_timing_calibration": True,
                                               "composer_v2_feasibility_options": True,
                                               "composer_v2_auto_quality": True,
@@ -356,7 +372,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
                     "density_feedback_capability": True,
                     "playability_engine": engine_status(),
                     "playability_policy_version": 3,
-                    "tasks": [_task.to_dict() for _task in _all_tasks()],
+                    "tasks": [_task.to_dict(summary=summary) for _task in _all_tasks()],
                     "datasets": _uploaded_datasets(),
                     "extractions": {key: dict(value) for key, value in _EXTRACTIONS.items()},
                 }
@@ -793,7 +809,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
                 return
             if parsed.path=='/api/preview/resource':
                 path=chart_preview.resource_path(query.get('id',[''])[0])
-                return chart_preview.serve_file(self,path,head=head)
+                return chart_preview.serve_file(self,path,head=head,playback=True)
             return self._json_response({'error':'预览接口不存在'},404)
         except FileNotFoundError as exc:return self._json_response({'error':str(exc)},404)
         except (OSError,ValueError,KeyError,TypeError) as exc:return self._json_response({'error':str(exc)},400)

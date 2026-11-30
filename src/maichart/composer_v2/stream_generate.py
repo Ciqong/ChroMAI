@@ -14,7 +14,7 @@ from .retry_sampling import RejectedEventTree,RetrySpaceExhausted
 from .generate import WindowSampler,_sample,_atom_heads,_new_guard,_check_window,_comfort,_action_sampling,_sampling_policy
 from .audio_metadata import resolve_chart_metadata
 from maichart.event_timing import EventPoint
-from maichart.generation.event_compile import compile_event_points
+from maichart.generation.event_compile import write_playable_chart
 from maichart.composer.event_set_codec import _atoms
 
 
@@ -568,6 +568,26 @@ class EventSampler(WindowSampler):
         if not offset:return self.reject_free(ids)
         if list(ids[:offset])!=self._retry_base[-offset:]:return False
         return self._fixed_retry_tree.reject(ids[offset:])
+    def _time_beat(self, time):
+        split = time.index(self.codec.phase_id)
+        return Fraction(int(''.join(self.codec.digits[i] for i in time[1:split]))) + self.codec.phases[time[-1]]
+
+    def _sample_time(self, target, after, end, bounds, fg):
+        lower, upper = bounds if bounds else (after, end)
+        time = []
+        while not time or time[-1] not in self.codec.phases:
+            choices = self.codec.time_choices(time, lower, upper)
+            self._audit_grammar = self.codec.time_choices(time, after, end) if bounds and self._probability else choices
+            allowed = fg.filter_time_choices(choices,time,lower,upper) if fg is not None else choices
+            if not time and (bounds or not getattr(self,'retry_allow_eos',True)) and self.codec.at_id in choices:
+                allowed = tuple(t for t in allowed if t != self.codec.eos_id)
+            self._free_choices = allowed
+            token = self.next(target+time, allowed)
+            time.append(token)
+            if token == self.codec.eos_id:
+                break
+        return time
+
     def propose(self,target,after,end,fixed=None):
         self._capture_hand = hasattr(getattr(self, 'model', None), 'hand_plan')
         self._current_hand_plan = None
@@ -593,19 +613,32 @@ class EventSampler(WindowSampler):
         if fixed is None:
             if scope!=getattr(self,'_retry_scope',None):
                 self._retry_tree=RejectedEventTree();self._retry_scope=scope
+                self._gap_bounds=None
             guidance=getattr(self,'condition_guidance',None)
             if guidance is not None:
                 self._peak_context=guidance.timing(after,end)
-            time=[]
-            while not time or time[-1] not in self.codec.phases:
-                grammar_allowed=self.codec.time_choices(time,after,end)
-                self._audit_grammar=grammar_allowed
-                allowed=fg.filter_time_choices(grammar_allowed,time,after,end) if fg is not None else grammar_allowed
-                if not time and not getattr(self,'retry_allow_eos',True) and self.codec.at_id in grammar_allowed:
-                    allowed=tuple(t for t in allowed if t!=self.codec.eos_id)
-                self._free_choices=allowed
-                token=self.next(target+time,allowed);time.append(token)
-                if token==self.codec.eos_id:self._finish_probability();return time
+            bounds = getattr(self,'_gap_bounds',None)
+            time = self._sample_time(target, after, end, bounds, fg)
+            recovery = getattr(self, 'gap_recovery', None)
+            if recovery is not None and bounds is None:
+                proposed = None if time == [self.codec.eos_id] else self._time_beat(time)
+                prefix = getattr(self._active_guard,'prefix', ())
+                occupied = max((finish for _, _, finish, sustained in prefix if sustained), default=0.)
+                bounds = recovery.window(after, proposed, end, occupied)
+                if bounds:
+                    choices = self.codec.time_choices([], *bounds)
+                    available = fg.filter_time_choices(choices, [], *bounds) if fg is not None else choices
+                    if self.codec.at_id in available:
+                        recovery.record(after, proposed, bounds, end)
+                        self._gap_bounds = bounds
+                        self._retry_tree = RejectedEventTree()
+                        self._rewind(target)
+                        if self._probability is not None:
+                            self._probability = EventProbability()
+                        time = self._sample_time(target, after, end, bounds, fg)
+            if time==[self.codec.eos_id]:
+                self._finish_probability()
+                return time
         else:
             time=self.codec._time(fixed.beat)
             fixed_scope=(*scope,fixed.beat,wanted)
@@ -613,9 +646,7 @@ class EventSampler(WindowSampler):
                 self._fixed_retry_tree=RejectedEventTree();self._fixed_retry_scope=fixed_scope
             self._retry_offset=len(time);self._retry_base.extend(time)
             self._forced_time_probability(target,time,after,end)
-        split=time.index(self.codec.phase_id)
-        event_beat=fixed.beat if fixed is not None else (
-            Fraction(int(''.join(self.codec.digits[i] for i in time[1:split])))+self.codec.phases[time[-1]])
+        event_beat=fixed.beat if fixed is not None else self._time_beat(time)
         out=_PlannedTokens(time) if self._capture_hand else list(time)
         used=set();atom=[];count=0;completed_atoms=[]
         while True:
@@ -822,6 +853,10 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
         action_seed=rng.initial_seed() ^ 0x9E3779B97F4A7C15
         sampler_options['action_generator']=torch.Generator(device=device).manual_seed(action_seed)
     omitted_history=frozenset()
+    gap_recovery = None
+    if getattr(args,'recover_music_gaps',False):
+        from .gap_recovery import MusicGapRecovery
+        gap_recovery = MusicGapRecovery(song)
 
     def make_sampler(history, *, trial_rng=None, extra_omissions=frozenset()):
         boundary=history[-1].beat-dataset.history_beats if history else Fraction(0)
@@ -832,6 +867,7 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
         if omissions:
             options['history_exclude']=omissions
         value=EventSampler(model,dataset,song,history,device,rng if trial_rng is None else trial_rng,args,**options)
+        value.gap_recovery = gap_recovery
         if event_rank_policy=='music_plan_v1' and (args.candidates>1 or getattr(args,'self_refine','off')!='off'
                                                  or enable_configuration_recovery):
             from .music_rank import prepare_song
@@ -1119,6 +1155,7 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
     from .self_refine import refine_worst_spans
     def _refine_sampler(history):
         value=EventSampler(model,dataset,song,history,device,rng,args,**sampler_options)
+        value.gap_recovery = gap_recovery
         value.retry_stats=retry_stats
         return value
     if getattr(args,'self_refine','off')!='off':
@@ -1131,11 +1168,10 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
     from .tail_guard import cleanup
     points,tail_report=cleanup(points,tempo,first,guard)
     export_end=Fraction(math.ceil(end*config.ticks_per_beat),config.ticks_per_beat)
-    text,_=compile_event_points(points,tempo_changes=[t for t in tempo if t.beat<=end],bpm=tempo[0].bpm,
+    output=write_playable_chart(args.output,points,tempo_changes=[t for t in tempo if t.beat<=end],bpm=tempo[0].bpm,
         first=first,end_beat=export_end,title=chart_meta['title'],artist=chart_meta['artist'],
         designer=chart_meta['designer'],difficulty=chart_meta['difficulty'],
         level=chart_meta['level_label'],strict_notes=False,explicit_taps=True)
-    output=Path(args.output).resolve();output.parent.mkdir(parents=True,exist_ok=True);output.write_text(text,encoding='utf-8')
     report=dict(family='chart_composer_v2',sequence_policy=config.sequence_policy,eos_policy='actual_chart_end_only',
         checkpoint=str(args.checkpoint),audio=str(audio_path),output=str(output),seed=args.seed,
         level=args.level,level_label=chart_meta['level_label'],title=chart_meta['title'],
@@ -1229,6 +1265,9 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
         guidance.report() if guidance is not None else dict(policy='off',manual={})))
     if report['cpu_runtime'] is not None:report['cpu_runtime']['actual_threads']=torch.get_num_threads()
     report['acceleration']=getattr(getattr(model,'_decoder_runtime',None),'report',None)
+    if gap_recovery is not None:
+        report['music_gap_recovery'] = dict(policy='active_music_v1', count=len(gap_recovery.corrections),
+            candidate_retries=gap_recovery.corrections)
     report['candidate_probability_audit']=dict(requested=bool(getattr(args,'record_candidate_probabilities',False)),
         status='recorded' if getattr(args,'record_candidate_probabilities',False) and phrase_count else
             'no_trial_competition' if getattr(args,'record_candidate_probabilities',False) else 'disabled',
@@ -1292,5 +1331,5 @@ def _reference_report(policy,references,*,requested='auto',selection='model'):
 
 def _generation_settings(args,device):
     keys=('level','seed','temperature','top_p','action_temperature','action_top_p','onset_strength','reference_selection','reference_strength','recent_configuration_strength','intensity_curve','intensity_strength','intercept_tap_on_slide','tap_on_slide_threshold_ms','intercept_slide_head_tap','touch_reachability_policy','touch_cohold_radius','forward_feasibility','forward_tap_on_slide_ms','self_refine','candidates','phrase_search','phrase_rank_policy','phrase_beats','phrase_commit_beats','cpu_threads','device','cache_dir',
-        'window_retries','rollback_windows','exhaustion_policy','max_events','condition','radar_style_guidance','eos_suppression','bpm','first','tempo_map','meter_map','tempo_detection','tempo_octave_policy','downbeat_alignment','record_candidate_probabilities','configuration_recovery','audio_device','inference_backend','intent_mode')
+        'window_retries','rollback_windows','exhaustion_policy','max_events','condition','radar_style_guidance','eos_suppression','recover_music_gaps','bpm','first','tempo_map','meter_map','tempo_detection','tempo_octave_policy','downbeat_alignment','record_candidate_probabilities','configuration_recovery','audio_device','inference_backend','intent_mode')
     return {**{key:getattr(args,key,None) for key in keys},'effective_device':str(device)}

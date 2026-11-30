@@ -2511,7 +2511,7 @@ def main(argv=None) -> int:
                     points, tempo_changes=tempo_changes, bpm=bpm, first=args.first,
                     title=args.title, artist=args.artist,
                     level=args.chart_level or str(condition.level), designer=args.designer,
-                    difficulty=condition.difficulty, strict_notes=args.strict_notes,
+                    difficulty=condition.difficulty, strict_notes=args.strict_notes, player_compatible=True,
                 )
             except ValueError as compile_error:
                 # Keep the exact event and quality artifacts even when the

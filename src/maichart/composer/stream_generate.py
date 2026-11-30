@@ -734,7 +734,8 @@ def generate(args,*,song_override=None,model_override=None,payload_override=None
         guard.checks=totals['guard_checks'];guard.rejections=totals['guard_rejections'];guard.reason_counts=Counter(totals['guard_reasons'])
         search_report['retry_counter_scope']='all_searched_candidates'
     text,_=compile_event_points(points,tempo_changes=song.tempo,first=song.first,
-        end_beat=Fraction(math.ceil(float(end)*4),4),level=str(condition.level),difficulty=condition.difficulty,strict_notes=True)
+        end_beat=Fraction(math.ceil(float(end)*4),4),level=str(condition.level),difficulty=condition.difficulty,
+        strict_notes=True,player_compatible=True,build_ir=False)
     physical=process_chart_points(points,song.tempo,song.first,guard.config)
     if getattr(args,'search_policy','phrase_v1')!='legacy':
         if physical.coverage.get('parse_errors') or any(guard.enforced(x) for x in physical.conflicts_detected):

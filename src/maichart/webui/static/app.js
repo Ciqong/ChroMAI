@@ -157,6 +157,8 @@ function composerV2GenerationPayload(options={}) {
   if(guidance?.checked && !guidance.disabled)payload.radar_style_guidance=true;
   const eosSuppression=element('#v2GenerateEosSuppression');
   if(eosSuppression?.checked && !eosSuppression.disabled)payload.eos_suppression=true;
+  const recoverGaps=element('#v2GenerateRecoverMusicGaps');
+  if(recoverGaps?.checked && !recoverGaps.disabled)payload.recover_music_gaps=true;
   for (const [key,selector,label,bounds] of [
     ['action_temperature','#v2GenerateActionTemperature','配置温度',{min:0}],
     ['action_top_p','#v2GenerateActionTopP','配置 Top-p',{min:0,max:1,exclusiveMin:true}],
@@ -333,14 +335,16 @@ function composerV2CompletionMessage(task) {
   const batch=task.result?.composer_v2_batch;
   if(batch && Array.isArray(batch.charts)) {
     const conflicts=batch.charts.filter(x=>x.status==='completed').reduce((sum,x)=>sum+Number(x.accepted_with_conflicts_count||0),0);
-    return `Composer v2 批量生成结束：成功 ${batch.completed}/${batch.count} 张${batch.failed?`，失败 ${batch.failed} 张（详见批量报告）`:''}${conflicts?`，共放行 ${conflicts} 个冲突事件`:''}。顶部预览可逐张切换，输出位于各自的 seed 目录；仍需试听与游玩检查。`;
+    const gapRetries=batch.charts.reduce((sum,x)=>sum+Number(x.music_gap_retries||0),0);
+    return `Composer v2 批量生成结束：成功 ${batch.completed}/${batch.count} 张${batch.failed?`，失败 ${batch.failed} 张（详见批量报告）`:''}${conflicts?`，共放行 ${conflicts} 个冲突事件`:''}${gapRetries?`，长空白重采 ${gapRetries} 次`:''}。顶部预览可逐张切换，输出位于各自的 seed 目录；仍需试听与游玩检查。`;
   }
   const report=task.result?.composer_v2_report||{},timing=report.timing;
   const count=Number(report.accepted_with_conflicts_count||0);
   const references=report.rhythm_structure;
   const referenceNote=references && Number.isFinite(Number(references.context_refreshes))
     ?`，对齐参考 ${references.refreshes_with_reference}/${references.context_refreshes} 次${references.mean_reference_score!=null?`（平均可信度 ${Number(references.mean_reference_score).toFixed(2)}）`:''}`:'';
-  const base=(count>0?`Composer v2 生成完成（放行 ${count} 个冲突事件）`:"Composer v2 生成完成")+referenceNote;
+  const gapNote=report.music_gap_recovery?`，长空白重采 ${report.music_gap_recovery.count} 次`:'';
+  const base=(count>0?`Composer v2 生成完成（放行 ${count} 个冲突事件）`:"Composer v2 生成完成")+referenceNote+gapNote;
   if(timing?.automatic_tempo_map_applied) {
     const map=timing.effective_tempo_map||[];
     const source=timing.tempo_source==='audio_local_ratio'?'，局部检测':'';
@@ -360,6 +364,8 @@ function requireV2SplitSamplingSupport(status,payload) {
     throw new Error('关闭编排构思的对照选项需要新版 WebUI 后台。');
   if(payload.eos_suppression && !status.training_capabilities?.composer_v2_eos_suppression)
     throw new Error('请重启更新后的 WebUI，再启用提前结束抑制。');
+  if(payload.recover_music_gaps && !status.training_capabilities?.composer_v2_music_gap_recovery)
+    throw new Error('请重启更新后的 WebUI，再启用曲中长空白修复。');
   if(payload.radar_style_guidance && !status.training_capabilities?.composer_v2_radar_style_guidance)
     throw new Error('请重启更新后的 WebUI，再启用手动 Radar / Style 增强。');
   const customFeasibility = payload.phrase_search==='hybrid'
@@ -1877,7 +1883,7 @@ let restoredSettingNotice = "";
 // and every training control are deliberately absent: resetting the generation
 // panel must never endanger a training configuration the user settled on.
 const GENERATION_PARAM_FIELDS = [
-  "v2GenerateConfigurationRecovery", "v2RadarStyleGuidance", "v2GenerateEosSuppression", "v2GenerateIntentMode",
+  "v2GenerateConfigurationRecovery", "v2RadarStyleGuidance", "v2GenerateEosSuppression", "v2GenerateRecoverMusicGaps", "v2GenerateIntentMode",
   "v2EvalManifest", "v2EvalLimitCharts", "v2EvalMaxBatches", "v2EvalTimingRollouts", "v2EvalCpuThreads", "v2EvalWindowSampling", "v2EvalCheckTrainingOverlap", "v2EvalWritingProbe", "v2EvalBatchManifest", "v2AuditInput",
   "v2GenerateRecordCandidateProbabilities", "v2GenerateTemperature", "v2GenerateTopP", "v2GenerateActionTemperature", "v2GenerateActionTopP", "v2GenerateOnsetStrength", "v2GenerateReferenceStrength", "v2GenerateRecentConfigurationStrength", "v2GenerateInterceptTapOnSlide", "v2GenerateTapOnSlideThresholdMs", "v2GenerateInterceptSlideHeadTap", "v2GenerateForwardFeasibility", "v2GenerateForwardTapOnSlideMs", "v2GenerateTouchReachabilityPolicy", "v2GenerateTouchCoholdRadius", "v2GenerateSelfRefine", "v2GenerateCandidates", "v2GenerateCount", "v2GenerateParallel", "v2GenerateWindowRetries", "v2GenerateDevice", "v2GenerateMaxEvents", "v2GenerateRollbackWindows", "v2GenerateExhaustionPolicy", "v2GenerateCpuThreads", "v2GenerateAutoFirst", "v2GenerateTempoDetection", "v2GeneratePhraseSearch", "v2GeneratePhraseBeats", "v2GeneratePhraseCommitBeats", "v2GeneratePhraseRankPolicy", "v2GenerateTempoOctavePolicy", "v2GenerateDownbeatAlignment",
   "tempoMode", "division",                                  // 节拍与时间轴
@@ -1987,6 +1993,7 @@ function element(selector) {
 }
 
 async function api(path, body) {
+  if (path === "/api/status" && body === undefined) path += "?summary=1";
   const response = await fetch(path, body === undefined ? { cache: "no-store" } : {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   });
@@ -4861,7 +4868,7 @@ function composerGenerationSummary(task) {
     const intentSummary=({selected:intent?.max_logit_shift>0?'构思已引导局部试写；':'已选编排构思；',
       abstained:'构思未通过适用性判断；'})[intent?.status]
       ?? (intent?.requested==='off'?'已关闭编排构思；':'');
-    return `Composer v2；实际 seed ${report.seed??settings.seed??"未记录"}；${settingsSummary}${rankSummary}${intentSummary}候选数 ${report.candidates??settings.candidates??"未记录"}；${scope}冲突恢复预算 ${report.recovery_budget??report.rollback_windows??settings.rollback_windows??2} 次；全曲实际撤回 ${report.rollbacks?.length??0} 次，Hold时值修复 ${report.duration_repairs?.length??0} 次；放行冲突事件 ${report.accepted_with_conflicts_count??0} 个；详见 .composer_v2.json 和冲突报告，仍需试听与游玩检查。`;
+    return `Composer v2；实际 seed ${report.seed??settings.seed??"未记录"}；${settingsSummary}${rankSummary}${intentSummary}候选数 ${report.candidates??settings.candidates??"未记录"}；${scope}冲突恢复预算 ${report.recovery_budget??report.rollback_windows??settings.rollback_windows??2} 次；全曲实际撤回 ${report.rollbacks_count??report.rollbacks?.length??0} 次，Hold时值修复 ${report.duration_repairs_count??report.duration_repairs?.length??0} 次；放行冲突事件 ${report.accepted_with_conflicts_count??0} 个；详见 .composer_v2.json 和冲突报告，仍需试听与游玩检查。`;
   }
   if (task.kind !== "composer_generate") return null;
   const result=task.result||{},report=result.composer_report||{},settings=result.effective_settings||{};

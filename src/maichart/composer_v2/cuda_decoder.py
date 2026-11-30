@@ -11,6 +11,8 @@ class _StepGraph:
     def __init__(self, layers, x, condition, beats, audio, state, tile, capacity):
         self.layers = layers
         self.capacity = capacity
+        self.tail_token = None
+        self.tail_length = 0
         self.x = torch.empty_like(x)
         self.condition = torch.empty_like(condition)
         self.beats = torch.empty_like(beats)
@@ -98,13 +100,19 @@ class _StepGraph:
         past = state['length']
         self._inputs(x, condition, beats, audio, state, tile)
         packed = self._live_storage(state, past)
-        # Copy from the actual branch, including after rewind, prefill or repair.
-        self.history[..., :past, :].copy_(packed[..., :past, :])
+        # A straight continuation already has all but the last token in scratch.
+        # On a branch change, prefill or rewind the branch storage is authoritative.
+        continuing = (self.tail_token is not None and self.tail_token is state.get('cuda_graph_tail')
+                      and self.tail_length == past)
+        begin = past - 1 if continuing else 0
+        self.history[..., begin:past, :].copy_(packed[..., begin:past, :])
         self.mask.zero_()
         self.mask[:, :past].copy_(mask[:, :past])
         self.mask[:, -1:].copy_(mask[:, -1:])
         self.graph.replay()
         packed[..., past:past+1, :].copy_(self.history[..., -1:, :])
+        self.tail_token = state['cuda_graph_tail'] = object()
+        self.tail_length = past + 1
         for live in state['layers']:
             live['self_kv'] = tuple(buf[..., :past+1, :] for buf in live['self_kv_storage'])
         return self.output

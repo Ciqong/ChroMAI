@@ -623,6 +623,7 @@ class ComposerV2(nn.Module):
             if 'self_kv' in layer:
                 layer['self_kv']=tuple(value[:,:,:length] for value in layer['self_kv'])
         state['length']=length
+        state.pop('cuda_graph_tail',None)
         state.pop('last_segment',None)
     def condition_context(self,batch):
         values=batch['condition'].float()
@@ -649,7 +650,6 @@ class ComposerV2(nn.Module):
         start=state['length'] if use_cache else 0
         value=ids[:,start:];beats=batch['token_beats'][:,start:]
         index=torch.arange(start,length,device=ids.device)[None].expand_as(value)
-        starts=torch.tensor([float(s) for s in batch.get('start_beat',[0.]*ids.size(0))],device=ids.device)
         structured=hasattr(self,'phase_position')
         weight=self.token_weight() if structured else self.embedding.weight
         x=(F.embedding(value,weight,padding_idx=self.codec.pad_id) if structured else self.embedding(value))*math.sqrt(self.config.d_model)
@@ -663,7 +663,9 @@ class ComposerV2(nn.Module):
             writing_tiles=indices
             preview=cache['entry_context'][indices.clamp_min(0)]
             x=x+preview*(self.entry_query_tokens[value] & indices.ge(0))[...,None]
-        if self.config.sequence_policy=='window_v1':x=x+positions(beats+starts[:,None],self.config.d_model)
+        if self.config.sequence_policy=='window_v1':
+            starts=torch.tensor([float(s) for s in batch.get('start_beat',[0.]*ids.size(0))],device=ids.device)
+            x=x+positions(beats+starts[:,None],self.config.d_model)
         if structured:
             from .rhythm_structure import phase_features
             # Sub-beat phase of each token's clock, its stream region (carry,
@@ -710,6 +712,7 @@ class ComposerV2(nn.Module):
         if accelerated is not None:
             x=accelerated
         else:
+            state.pop('cuda_graph_tail',None)
             for i,layer in enumerate(self.decoder):
                 x=self._training_block(layer,x,condition,batch['token_mask'],beats,cache,
                     state=state['layers'][i] if use_cache else None,groups=groups,
@@ -774,25 +777,35 @@ class ComposerV2(nn.Module):
                     intent_plan.record_execution(adjusted, strength[button_queries])
                 logits = logits + adjusted
             return logits
-        logits=F.linear(normalized,weight,self.output_bias)
+        loss_positions = batch.get('loss_positions') if not incremental else None
+        def score_rows(tensor):
+            if loss_positions is None:
+                return tensor
+            return tensor.flatten(0,1).index_select(0,loss_positions)
+        projected = score_rows(normalized)
+        logits=F.linear(projected,weight,self.output_bias)
         if hand_bias is not None:
-            logits.index_add_(-1,self.hand_plan.ids,hand_bias.index_select(-1,self.hand_plan.columns).to(logits.dtype))
+            logits.index_add_(-1,self.hand_plan.ids,score_rows(hand_bias).index_select(-1,self.hand_plan.columns).to(logits.dtype))
         if rim_features is not None:
-            rim_bias=self.spatial_history.rim_bias(normalized,rim_features).to(logits.dtype)
+            rim_bias=self.spatial_history.rim_bias(projected,score_rows(rim_features)).to(logits.dtype)
             logits.index_add_(-1,self.rim_button_ids,rim_bias)
         if intent_plan is not None and intent_plan.strength > 0.:
             candidates = self.intent.component_ids
             residual, strength = self.intent.residual(normalized, value, beats,
                 weight.index_select(0, candidates), intent_plan)
             residual = residual.to(logits.dtype)
-            logits.index_add_(-1, candidates, residual)
+            logits.index_add_(-1, candidates, score_rows(residual))
             intent_plan.record_execution(residual[:, -1], strength[:, -1])
             if not use_cache:
                 cache['intent_execution'] = (strength.detach(), residual.detach().float().abs().mean(-1))
         if hasattr(self, 'onset_readout') and batch.get('onset_strength', 1.) != 0:
             from .onset_readout import apply_phase_evidence
-            logits = apply_phase_evidence(logits, cache['onset_scores'], batch['phase_queries_cpu'],
-                self.phase_token_ids, start=start, strength=batch.get('onset_strength', 1.))
+            if loss_positions is None:
+                logits = apply_phase_evidence(logits, cache['onset_scores'], batch['phase_queries_cpu'],
+                    self.phase_token_ids, start=start, strength=batch.get('onset_strength', 1.))
+            else:
+                logits = apply_phase_evidence(logits[None], cache['onset_scores'], batch.get('loss_phase_queries', ()),
+                    self.phase_token_ids, strength=batch.get('onset_strength', 1.))[0]
         if use_cache:
             state['length']=length;cache['decode_state']=state
         if decision_positions is not None:
@@ -837,7 +850,7 @@ class ComposerV2(nn.Module):
                 and batch.get('intent_strength', 1.) != 0.):
             execution = cache.get('intent_execution')
             if execution is None:
-                zero = logits.new_zeros(logits.shape[:2], dtype=torch.float32)
+                zero = logits.new_zeros(batch['input_ids'].shape, dtype=torch.float32)
                 execution = (zero, zero)
             future['intent_execution'] = execution
             future['intent_plan'] = cache['intent_plan']
@@ -847,7 +860,12 @@ class ComposerV2(nn.Module):
         logits=output['logits'].float();labels=batch['labels'];active=labels.ne(-100)
         weights=batch.get('token_weights',active.float()).float()*active
         weights=weights*batch.get('sample_weight',weights.new_ones(weights.size(0)))[:,None]
-        costs=F.cross_entropy(logits.flatten(0,1),labels.flatten(),ignore_index=-100,reduction='none').reshape_as(weights)
+        if 'loss_positions' in batch:
+            rows = batch['loss_positions']
+            selected = F.cross_entropy(logits, labels.flatten().index_select(0, rows), reduction='none')
+            costs = torch.zeros_like(weights).flatten().index_copy(0, rows, selected).reshape_as(weights)
+        else:
+            costs=F.cross_entropy(logits.flatten(0,1),labels.flatten(),ignore_index=-100,reduction='none').reshape_as(weights)
         mass=weights.sum().clamp_min(1);loss=(costs*weights).sum()/mass
         indices=labels.clamp_min(0)
         # index_select avoids the Intel XPU boolean advanced-index kernel;

@@ -249,6 +249,7 @@ def inspect_bundle(path,progress=None):
 
 
 def import_bundle(preview, workspace_root, progress=None):
+    from maichart.training.reviewed_generation import library_file_lock
     path=Path(preview['archive']).resolve()
     if list(_stat(path))!=preview['archive_stat']:raise ValueError('片段包已变化，请重新预览')
     root=Path(workspace_root).resolve()/'reviewed_imports';root.mkdir(parents=True,exist_ok=True)
@@ -257,20 +258,20 @@ def import_bundle(preview, workspace_root, progress=None):
         if metadata['bundle_id']!=preview['bundle_id']:raise ValueError('片段包已变化，请重新预览')
         for number,(name,expected) in enumerate(assets.items(),1):
             destination=root/name;destination.parent.mkdir(parents=True,exist_ok=True)
-            if destination.is_file():
-                if audio_sha256(destination)!=expected:raise ValueError('已导入资源发生变化，请保留原文件并重新核对')
-            else:
-                fd,temp=tempfile.mkstemp(dir=destination.parent,suffix='.partial');digest=hashlib.sha256()
-                try:
-                    with os.fdopen(fd,'wb') as target,archive.open(name) as source:
-                        while chunk:=source.read(CHUNK):target.write(chunk);digest.update(chunk)
-                    if digest.hexdigest()!=expected:raise ValueError('片段包资源校验失败')
-                    os.replace(temp,destination)
-                finally:Path(temp).unlink(missing_ok=True)
+            with library_file_lock(root/'.asset-locks'/expected):
+                if destination.is_file():
+                    if audio_sha256(destination)!=expected:raise ValueError('已导入资源发生变化，请保留原文件并重新核对')
+                else:
+                    fd,temp=tempfile.mkstemp(dir=destination.parent,suffix='.partial');digest=hashlib.sha256()
+                    try:
+                        with os.fdopen(fd,'wb') as target,archive.open(name) as source:
+                            while chunk:=source.read(CHUNK):target.write(chunk);digest.update(chunk)
+                        if digest.hexdigest()!=expected:raise ValueError('片段包资源校验失败')
+                        os.replace(temp,destination)
+                    finally:Path(temp).unlink(missing_ok=True)
             if progress:progress(dict(stage='importing',completed=number,total=len(assets)))
     # One logical import collection. Re-importing identical material cannot
     # multiply its training weight; newer overlapping approvals replace older.
-    from maichart.training.reviewed_generation import library_file_lock
     with library_file_lock(root/'imports.lock'):
         return _publish_import(metadata,preview,root,workspace_root)
 

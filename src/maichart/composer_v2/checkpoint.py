@@ -236,6 +236,7 @@ def inspect_payload(payload):
         supervision_audit=payload.get('supervision_audit') or {},
         data_contract=payload.get("data_identity") or {},epoch=state.get("epoch",0),
         batch_cursor=state.get("batch_cursor",0),optimizer_steps=state.get("optimizer_steps",0),
+        update_attempts=state.get("update_attempts",state.get("optimizer_steps",0)),
         inference_only=bool(payload.get("inference_only")),best_basis=payload.get("best_basis"),
         condition_contract=capabilities_contract,
         sequence_policy=model_fields.get('sequence_policy','window_v1'),

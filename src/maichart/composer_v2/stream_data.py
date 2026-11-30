@@ -512,11 +512,16 @@ class StreamDataset(ComposerV2Dataset):
             history = known[history_index:_prefix_end]
         # Training can reuse the immutable native index, with strict causal filtering.
         state=song.sustain if training else None
+        generated_sustains = None
         if not training and any('[' in p.note_text for p in known):
-            from maichart.generation.sustain_state import SustainStateIndex
-            from maichart.event_timing import EventTempo
-            state=SustainStateIndex(known,[EventTempo(b,t) for b,t in zip(song.clock.beats,song.clock.bpms)],song.clock.seconds[0])
+            from .stream_sustain import PrefixSustains
+            generated_sustains = getattr(self, '_generated_sustains', None)
+            if generated_sustains is None or generated_sustains.clock is not song.clock:
+                self._generated_sustains = generated_sustains = PrefixSustains(song.clock)
+            generated_sustains.update(known)
         def active_sources(at):
+            if generated_sustains is not None:
+                return generated_sustains.active(at)
             if state is None:return set()
             second=song.clock.at(at)
             return {Fraction(m['source_beat']) for m in state._candidate_markers(second)

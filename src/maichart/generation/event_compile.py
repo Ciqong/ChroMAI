@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
+import tempfile
 from collections import defaultdict
 from decimal import Decimal
 from fractions import Fraction
@@ -31,6 +34,21 @@ from maichart.maidata import parse_maidata_metadata
 from maichart.notes import _split_top_level_slashes, expand_compact_taps, parse_timing_point_notes, parsed_note_to_chart_note
 
 
+def exact_divisions(start, target, *, player_compatible=False):
+    """Yield the original reciprocal clock steps between two export anchors."""
+    while start < target:
+        remaining = target - start
+        division = 4 * remaining.denominator // gcd(remaining.numerator, 4)
+        if player_compatible and division > 2**31 - 1:
+            from .playback_grid import bounded_cells
+            for cell in bounded_cells(remaining / 4):
+                yield start, cell
+                start += Fraction(4, cell)
+            return
+        yield start, division
+        start += Fraction(4, division)
+
+
 def compile_event_points(
     points: Iterable[EventPoint],
     *,
@@ -47,6 +65,7 @@ def compile_event_points(
     strict_notes: bool = False,
     build_ir: bool = True,
     explicit_taps: bool = False,
+    player_compatible: bool = False,
 ) -> tuple[str, ChartIR | None]:
     """Compile a full Maidata document and verify its exact event roundtrip.
 
@@ -125,19 +144,12 @@ def compile_event_points(
     rendered: list[tuple[Fraction, str]] = []
     current_division: int | None = None
     for start, target in zip(anchors, anchors[1:]):
-        beat = start
-        while beat < target:
-            remaining = target - beat
-            # Choose the smallest exact reciprocal grid for this local
-            # remainder. For example 4/3 beats becomes {3}; 1/7 becomes
-            # {28}. No floating-point rounding is involved.
-            division = 4 * remaining.denominator // gcd(remaining.numerator, 4)
+        for beat, division in exact_divisions(start, target, player_compatible=player_compatible):
             prefix = "".join(f"({_format_number(change.bpm)})" for change in tempos.get(beat, []))
             if division != current_division:
                 prefix += f"{{{division}}}"
                 current_division = division
             rendered.append((beat, prefix + by_beat.get(beat, "")))
-            beat += Fraction(4, division)
     end_prefix = "".join(f"({_format_number(change.bpm)})" for change in tempos.get(end, []))
     rendered.append((end, end_prefix + "E"))
 
@@ -175,6 +187,36 @@ def compile_event_points(
         detail = "; ".join(differences[:4])
         raise ValueError(f"Compiled Maidata does not preserve exact events, tempos, or metadata. {detail}")
     return maidata_text, _build_ir(reparsed, inote, designer) if build_ir else None
+
+
+def write_playable_chart(output, points, *, tempo_changes, end_beat, **metadata):
+    """Publish a verified player file, retaining exact input if timing is unrepresentable."""
+    from .playback_grid import PlaybackGridError
+    output = Path(output).resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    points = tuple(points)
+    tempo_changes = tuple(tempo_changes)
+    try:
+        text, _ = compile_event_points(points, tempo_changes=tempo_changes, end_beat=end_beat,
+                                       player_compatible=True, build_ir=False, **metadata)
+    except PlaybackGridError as error:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=output.parent, delete=False,
+                                         prefix=output.stem+'.exact-', suffix='.chart.json') as backup:
+            json.dump(dict(schema='maichart-event-chart-v1', points=[p.to_dict() for p in points],
+                           tempo_changes=[dict(beat=str(t.beat), bpm=t.bpm) for t in tempo_changes], end_beat=str(end_beat),
+                           **metadata), backup, ensure_ascii=False)
+        raise PlaybackGridError(f'{error} 完整音符和原始拍位已保存到 {backup.name}') from error
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=output.parent, delete=False,
+                                         prefix=output.name+'.', suffix='.tmp') as stream:
+            temporary = Path(stream.name)
+            stream.write(text)
+        os.replace(temporary, output)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    return output
 
 
 def build_event_chart_ir(

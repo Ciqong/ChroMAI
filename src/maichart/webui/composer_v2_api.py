@@ -396,6 +396,7 @@ def start_chartgate_setup(handler,payload,*,runtime):
 
 
 def start_train(handler,payload,*,runtime):
+    from maichart.composer_v2.training_output import WEIGHTS, check_destination, check_resume_work
     _family(payload)
     if payload.get("auto_preprocess"): raise ValueError("Composer v2 请先准备训练 manifest")
     _requested_auto_quality_scope(payload)
@@ -408,17 +409,18 @@ def start_train(handler,payload,*,runtime):
         checked=inspection(parent)
         if not checked.get("valid") or not checked.get("can_resume" if mode=="resume" else "can_init",False):
             raise ValueError("Composer v2 checkpoint 不支持当前训练方式："+str(checked.get("error") or checked.get("errors")))
-        if mode=="finetune" and parent.parent==directory:
-            raise ValueError("finetune 必须使用新的 checkpoint 目录")
         if mode=="resume":
             saved_args=checked.get("args") or {}
             payload={**{key:value for key,value in saved_args.items() if key in TRAIN_DEFAULTS},**payload}
+            check_resume_work(checked, _integer(payload,'epochs',TRAIN_DEFAULTS['epochs'],minimum=1),
+                              _integer(payload,'max_steps',TRAIN_DEFAULTS['max_steps']))
         # Both modes retain the parent's model and audio configuration.
         # The trainer may append observed vocabulary entries during finetune.
         fixed=checked.get("model_config") or checked.get("config") or {}
         for key in ("audio_layers","song_layers","d_model","layers","nhead","dim_feedforward","dropout","window_beats","history_beats","future_beats","ticks_per_beat","max_tokens","audio_backend","mert_model"):
             if key in fixed and not (key=="audio_layers" and mode=="finetune" and payload.get(key) is not None):payload[key]=fixed[key]
         payload['refresh_events']=fixed.get('refresh_events',16)
+    check_destination(directory, mode, parent)
     sequence_policy = 'continuous_events_v1' if mode == 'fresh' else fixed.get('sequence_policy', 'window_v1')
     hand = hand_plan.resolve(payload.get('hand_plan_policy','auto'), saved=fixed if parent else None,
                              resume=mode=='resume')
@@ -666,8 +668,6 @@ def start_train(handler,payload,*,runtime):
     if mode!="resume" and source=="manual" and validation is None:raise ValueError("手动验证需要提供 validation_manifest")
     mert_model=_path(payload["mert_model"],"本地 MERT 目录",exists=True,directory=True) if payload.get("mert_model") else None
     if mert_model:_arg(args,"--mert-model",mert_model)
-    artifacts=[directory/name for name in ("composer_v2_last.pt","composer_v2_best.pt","composer_v2_inference.pt")]
-    if mode=="fresh" and any(path.exists() for path in artifacts):raise ValueError("fresh 输出目录已有 Composer v2 权重，请选择新目录")
     split_report=None
     source_manifest=manifest
     if mode=="resume":
@@ -724,7 +724,7 @@ def start_train(handler,payload,*,runtime):
         raise ValueError("未知 Composer v2 condition_policy")
     _arg(args, "--condition-policy", condition_policy)
     settings["condition_policy"] = condition_policy
-    return _start(handler,runtime,"composer_v2_train",args,settings,[directory/name for name in ("composer_v2_last.pt","composer_v2_best.pt","composer_v2_inference.pt")],directory)
+    return _start(handler,runtime,"composer_v2_train",args,settings,[directory/name for name in WEIGHTS],directory)
 
 def start_generate(handler,payload,*,runtime):
     args,settings,paths = prepare_generation(payload,runtime=runtime)
@@ -782,6 +782,14 @@ def prepare_generation(payload, *, runtime, inspections=None, preview=False):
         raise ValueError('提前结束抑制仅适用于连续事件检查点')
     settings['eos_suppression']=eos_suppression
     if eos_suppression:args.append('--eos-suppression')
+    recover_gaps = payload.get('recover_music_gaps', False)
+    if not isinstance(recover_gaps, bool):
+        raise ValueError('修复曲中长空白必须为开关值')
+    if recover_gaps and checked.get('sequence_policy') != 'continuous_events_v1':
+        raise ValueError('修复曲中长空白仅适用于连续事件检查点')
+    settings['recover_music_gaps'] = recover_gaps
+    if recover_gaps:
+        args.append('--recover-music-gaps')
     record_probabilities=payload.get('record_candidate_probabilities',GENERATION_DEFAULTS['record_candidate_probabilities'])
     if not isinstance(record_probabilities,bool):
         raise ValueError('record_candidate_probabilities 必须是布尔值')

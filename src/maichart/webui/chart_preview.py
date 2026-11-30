@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from datetime import datetime
+from functools import lru_cache
 import hashlib
 import json
 import math
@@ -490,7 +491,19 @@ def latest(*, project, log_root):
     return None
 
 
-def serve_file(handler, path, *, head=False, immutable=False):
+@lru_cache(maxsize=16)
+def _playback_text(path, mtime_ns, size):
+    from maichart.generation.playback_grid import compatible_document
+    from maichart.maidata import decode_text_with_encoding
+    raw = path.read_bytes()
+    if not re.search(rb'\{[0-9]{10,}\}', raw):
+        return None
+    text, _ = decode_text_with_encoding(raw)
+    adapted = compatible_document(text)
+    return None if adapted == text else adapted.encode('utf-8')
+
+
+def serve_file(handler, path, *, head=False, immutable=False, playback=False):
     """Bounded streaming, correct WASM MIME and media Range/HEAD support."""
     path=Path(path)
     if not path.is_file():return handler._json_response({'error':'文件不存在'},404)
@@ -500,7 +513,10 @@ def serve_file(handler, path, *, head=False, immutable=False):
     compressed=False
     if immutable and not handler.headers.get('Range') and 'gzip' in handler.headers.get('Accept-Encoding','').lower() and path.with_name(path.name+'.gz').is_file():
         path=path.with_name(path.name+'.gz');compressed=True
-    size=path.stat().st_size
+    stat=path.stat()
+    data = (_playback_text(path, stat.st_mtime_ns, stat.st_size)
+            if playback and path.suffix.lower() in {'.txt', '.maidata'} else None)
+    size=len(data) if data is not None else stat.st_size
     start,end=0,size-1
     requested=handler.headers.get('Range')
     if requested:
@@ -525,6 +541,9 @@ def serve_file(handler, path, *, head=False, immutable=False):
     handler.end_headers()
     if head:return
     try:
+        if data is not None:
+            handler.wfile.write(data[start:end+1])
+            return
         with path.open('rb') as source:
             source.seek(start)
             remaining=length

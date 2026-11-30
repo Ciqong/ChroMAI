@@ -118,7 +118,7 @@ def generate(args):
     audio_end = beat_at_second(bounds['effective_end_sec'], song.tempo, song.first)
     export_end, export_timing = export_end_timing(audio_end, song.tempo, song.first)
     text, _ = compile_event_points(points, tempo_changes=song.tempo, bpm=song.tempo[0].bpm,
-        first=args.first, end_beat=export_end, level=str(condition.level))
+        first=args.first, end_beat=export_end, level=str(condition.level), player_compatible=True, build_ir=False)
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
     reference = summarize_reference(analyze_maidata(text))
