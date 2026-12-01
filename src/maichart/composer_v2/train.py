@@ -21,6 +21,7 @@ from .checkpoint import FAMILY,SCHEMA,read,save,save_epoch_snapshot,inspect_payl
 from .codec import ComponentCodec
 from .data import (AUDIO_LOCAL_BATCH_ORDER, GLOBAL_BATCH_ORDER, ComposerV2Dataset,
                    collate_composer_v2, LengthBucketBatchSampler)
+from .training_memory import RecentCudaTiming, auto_replay_mode
 from .conditions import LEVEL_ONLY,RADAR_STYLE,POLICIES,condition_contract,policy_from_config
 from . import chart_dialect, hand_plan, intent_policy, learning_rate, timing_recovery, spatial_policy
 from .defaults import AUDIO_WRITING_POLICIES
@@ -334,6 +335,16 @@ def _sync(device):
 def _autocast(device,precision):
     if precision=="fp32":return nullcontext()
     return torch.autocast(device_type=device.type,dtype=torch.bfloat16 if precision=="bf16" else torch.float16)
+
+
+def _rescale_gradients(parameters, factor, device):
+    gradients = [p.grad for p in parameters if p.grad is not None]
+    if device.type == 'cuda' and gradients:
+        # Identical per-element scaling before clipping, with batched launches.
+        torch._foreach_mul_(gradients, factor)
+    else:
+        for gradient in gradients:
+            gradient.mul_(factor)
 
 def _cpu_budget(batch,time_tokens=None):
     active=batch["labels"].ne(-100)
@@ -1112,6 +1123,11 @@ def _train(args):
         model.hand_training_recordings=set(hashes) if all(hashes) else None
     from .training_memory import configure as configure_memory, configure_projection_packing, configure_decoder_flash_attention, cuda_stats
     memory_policy=configure_memory(model,getattr(args,'activation_checkpointing','auto'),device)
+    track_peak_batch = family == 'levare_v1' and device.type == 'cuda'
+    adaptive_replay = track_peak_batch and memory_policy['enabled'] and memory_policy['scope'] == 'decoder'
+    normalized_replay = model.config.attention_normalization == 'qk_rms_v1' and not torch.are_deterministic_algorithms_enabled()
+    if adaptive_replay:
+        memory_policy['adaptive_replay'] = True
     projection_policy=configure_projection_packing(model,args.attention_projection_packing,device)
     flash_policy=configure_decoder_flash_attention(model,flash,device)
     if parent:
@@ -1333,9 +1349,9 @@ def _train(args):
     if device.type=="cuda":torch.cuda.reset_peak_memory_stats(device)
     elif device.type=='xpu':torch.xpu.reset_peak_memory_stats(device)
     initial_steps = state['optimizer_steps']
-    track_peak_batch = family == 'levare_v1' and device.type == 'cuda'
     peak_batch = None
     for epoch in range(int(state["epoch"]),args.epochs):
+        recent = RecentCudaTiming() if track_peak_batch else None
         sampler.set_epoch(epoch)
         cursor=int(state["batch_cursor"]) if epoch==state["epoch"] else 0
         epoch_started=time.perf_counter()
@@ -1361,11 +1377,29 @@ def _train(args):
             budget=max(1.,mass+mechanics_mass) if cpu_valid else 1.
             _select_loss_positions(batch)
             batch=_device_batch(batch,device)
+            if adaptive_replay:
+                free, _ = torch.cuda.mem_get_info(device)
+                if cuda_budget:
+                    free = min(free, cuda_budget * 2**30 - torch.cuda.memory_reserved(device))
+                tiles, frames = batch['tile_frames'].shape
+                # Observe a full accumulation with Adam's moments resident
+                # before trading more memory for less attention work.
+                allow_single = (normalized_replay and state['optimizer_steps'] - initial_steps >= 2
+                                and not batch.get('levare_preferences'))
+                model.auto_replay_mode = auto_replay_mode(
+                    free, model.auto_replay_mode, width=model.config.d_model, token_slots=batch['input_ids'].numel(),
+                    local_rows=tiles * ((frames + 1) // 2), allow_single=allow_single)
             if 'gesture_weights' in batch:
                 gesture_pairs_seen+=batch['gesture_weights'].numel()
+            if recent is not None:
+                forward_start = recent.mark()
             with _autocast(device,precision):
                 loss,metrics=model.loss(model(batch),batch)
+            if recent is not None:
+                backward_start = recent.mark()
             scaler.scale(loss*(budget/1024.)).backward()
+            if recent is not None:
+                backward_end = recent.mark()
             if 'layout_replay' in batch:
                 replay_keys+=len(batch['layout_replay']['coordinates'])
                 running[7]+=metrics['layout_replay_changed']
@@ -1396,9 +1430,10 @@ def _train(args):
             seen_samples+=len(batch["input_ids"]);seen_tokens+=tokens
             boundary=(batch_index+1)%args.grad_accumulation==0 or batch_index+1==len(loader)
             if boundary:
+                if recent is not None:
+                    update_start = recent.mark()
                 scaler.unscale_(optimizer)
-                for parameter in trainable_parameters:
-                    if parameter.grad is not None:parameter.grad.mul_(1024./max(1.,group_mass+group_mechanics_mass))
+                _rescale_gradients(trainable_parameters, 1024./max(1.,group_mass+group_mechanics_mass), device)
                 if group_mechanics_mass>0 and group_mass==0:
                     # AdamW must not advance momentum/decay on the writing model for an aux-only update.
                     for name,parameter in model.named_parameters():
@@ -1433,6 +1468,8 @@ def _train(args):
                     emit("progress",stage="nonfinite_update_skipped",epoch=epoch,batch=batch_index+1,
                          optimizer_steps=state["optimizer_steps"],reason=reason)
                 scaler.update();optimizer.zero_grad(set_to_none=True)
+                if recent is not None:
+                    update_end = recent.mark()
                 group_metrics.zero_();group_finite.fill_(True)
                 if levare_pending is not None:
                     levare_pending.zero_()
@@ -1455,6 +1492,14 @@ def _train(args):
                 elif peak_batch is not None and peak_batch['bytes'] != peak:
                     peak_batch = None
             ended=time.perf_counter();compute_sec+=ended-now
+            if recent is not None:
+                edit_rows = batch.get('levare_edit_example', ())
+                recent.add(forward_start, backward_start, backward_end,
+                           update_start if boundary else None, update_end if boundary else None,
+                           wall=ended-previous, data_wait=now-previous, samples=len(batch['input_ids']),
+                           input_slots=batch['input_ids'].numel(), audio_tiles=len(batch['tile_frames']),
+                           edit=bool(edit_rows and edit_rows[0]), pairs=len(batch.get('levare_writer_pairs', ())),
+                           replay=model.auto_replay_mode)
             if boundary and ended-last_position>=5.:
                 emit('position',stage='training',epoch=epoch+1,batch=batch_index+1,total=len(loader),
                      optimizer_steps=state['optimizer_steps'],update_attempts=state['update_attempts'],
@@ -1462,7 +1507,10 @@ def _train(args):
                      epoch_processed_batches=batch_index+1-cursor)
                 last_position=ended
             if boundary and (state["update_attempts"]%args.log_interval==0 or batch_index+1==len(loader)):
+                sync_started = time.perf_counter()
                 _sync(device)
+                if recent is not None:
+                    recent.include_sync_wait(time.perf_counter() - sync_started)
                 values=running.cpu().tolist();flush_epoch();elapsed=time.perf_counter()-began
                 emit("progress",stage="training",epoch=epoch+1,batch=batch_index+1,total=len(loader),
                     epoch_elapsed_sec=time.perf_counter()-epoch_started,epoch_start_batch=cursor,
@@ -1487,6 +1535,7 @@ def _train(args):
                     prefetch={"consumer_wait_sec":data_sec,"max_batches":1},elapsed_sec=elapsed,lr=optimizer.param_groups[0]["lr"],
                     audio_banks=dataset.audio_store.mapping_stats(),grad_norm=float(norm.detach()) if finite else None,**cuda_stats(device),
                     **({'levare_peak_batch': peak_batch} if track_peak_batch else {}),
+                    **({'recent_training_timing': recent.summary()} if recent is not None else {}),
                     gpu_peak_bytes=(torch.cuda.max_memory_allocated(device) if device.type=="cuda" else
                                     torch.xpu.max_memory_allocated(device) if device.type=='xpu' else 0),
                     **supervision_audit())

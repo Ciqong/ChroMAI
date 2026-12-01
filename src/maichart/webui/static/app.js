@@ -1179,7 +1179,7 @@ function composerV2TrainingView(task) {
     ['吞吐与计时（本次运行累计）',[
       ['token / 秒',show(n(metrics,'tokens_per_sec'),1)],['片段 / 秒',show(n(metrics,'samples_per_sec'),1)],
       ['已运行 / 秒',show(n(metrics,'elapsed_sec'),1)],['等待数据 / 秒',show(n(metrics,'data_sec'),1)],
-      ['主机提交与边界等待 / 秒',show(n(metrics,'compute_sec'),1)],
+      ['训练计算与等待（累计秒）',show(n(metrics,'compute_sec'),1)],
       ['音频特征映射打开次数',show(n(metrics?.audio_banks,'bank_opens'),0)],
       ['保留音频映射（份 / GiB）',n(metrics?.audio_banks,'mapped_bytes')===null?'未记录':`${metrics.audio_banks.open_banks} / ${(metrics.audio_banks.mapped_bytes/1024**3).toFixed(2)}`],
       ['峰值张量显存 / GiB',n(metrics,'gpu_peak_bytes')===null?'未记录':(metrics.gpu_peak_bytes/1024**3).toFixed(2)]]]];
@@ -1190,7 +1190,35 @@ function composerV2TrainingView(task) {
       rows.push(['采样时张量 / PyTorch 预留（GiB）',
         [metrics.gpu_allocated_bytes, metrics.gpu_reserved_bytes].map(v => (v / 1024 ** 3).toFixed(2)).join(' / ')]);
       if (peak) rows.push(['出现张量峰值的批次',
-        `第 ${peak.epoch} 轮，第 ${peak.batch} 批 · ${peak.tokens} token · ${peak.edit ? '含补写练习' : '常规写谱'}${peak.preference_pairs ? ' · 含真人 A/B' : ''}${peak.gru_capture ? ' · 录制 GPU 指令' : ''}`]);
+        `第 ${peak.epoch} 轮，第 ${peak.batch} 批 · ${peak.tokens} token · ${peak.edit ? '含补写练习' : peak.writer_pairs ? '含构思对照' : '常规写谱'}${peak.preference_pairs ? ' · 含真人 A/B' : ''}${peak.gru_capture ? ' · 录制 GPU 指令' : ''}`]);
+    }
+  }
+  const recent = metrics?.recent_training_timing;
+  if (recent?.batches > 0) {
+    cards.push([`最近 ${recent.batches} 批训练`, [
+      ['平均秒 / 批',show(n(recent,'wall_sec_per_batch'),3)], ['片段 / 秒',show(n(recent,'samples_per_sec'),2)],
+      ['等数据（秒 / 批）',show(n(recent,'data_wait_sec_per_batch'),3)],
+      ['前向与损失（毫秒 / 批）',show(n(recent,'forward_ms_per_batch'),1)],
+      ['反向传播（毫秒 / 批）',show(n(recent,'backward_ms_per_batch'),1)],
+      ['优化器（毫秒 / 次更新尝试）',show(n(recent,'optimizer_ms_per_attempt'),1)],
+      ['平均输入长度（含填充 token / 片段）',show(n(recent,'padded_tokens_per_sample'),0)],
+      ['局部音乐块 / 批',show(n(recent,'audio_tiles_per_batch'),1)],
+      ['补写批 / 构思对照批',`${recent.edit_batches} / ${recent.writer_pair_batches}`],
+      ['省去重复注意力计算的批数',show(n(recent,'single_replay_batches'),0)],
+      ['低显存下重算局部音乐的批数',show(n(recent,'local_replay_batches'),0)]]]);
+  } else if (n(metrics,'data_sec') !== null && n(metrics,'compute_sec') !== null) {
+    // Older trainers have cumulative wall counters. Two reports from the same
+    // epoch and resume cursor give a real interval, even during a running job.
+    const before = timingSamples.slice().reverse().find(row => row.epoch === metrics.epoch
+      && row.epoch_start_batch === metrics.epoch_start_batch && row.batch < metrics.batch
+      && n(row,'data_sec') !== null && n(row,'compute_sec') !== null);
+    if (before) {
+      const batches = metrics.batch - before.batch;
+      const wait = (metrics.data_sec - before.data_sec) / batches;
+      const compute = (metrics.compute_sec - before.compute_sec) / batches;
+      if (wait >= 0 && compute >= 0) cards.push([`近两次日志（${batches} 批）`, [
+        ['训练循环（秒 / 批）', show(wait + compute,3)], ['等数据（秒 / 批）',show(wait,3)],
+        ['计算与等待（秒 / 批）',show(compute,3)]]]);
     }
   }
   if(config.intensity_policy==='rate_curve_v1' || metrics?.curve_loss!=null || complete?.validation_curve_loss!=null) {
@@ -1280,7 +1308,8 @@ function composerV2TrainingView(task) {
   }
   return {status,progress:amount,knownTarget:target>0,indeterminate:preparing,cards,history,validationHistory,
     slideSteps:[...slideSteps].sort((a,b)=>a[0]-b[0]).slice(-40),spatialChecks:spatialChecks.slice(-8),
-    note:'累计训练 loss 可能掩盖近期退步，请同时查看固定片段验证与非相位时序 loss。当前版本在定期保存检查点时也会验证；预算为0时检查完整开发集，正数使用固定抽查片段。'};
+    note:'累计训练 loss 可能掩盖近期退步，请同时查看固定片段验证与非相位时序 loss。当前版本在定期保存检查点时也会验证；预算为0时检查完整开发集，正数使用固定抽查片段。'
+      + (recent?.batches ? ' 最近批次的前向、反向和优化器耗时均包含对应 CUDA 流上的等待。' : '')};
 }
 
 function renderComposerV2TrainingMetrics(task,panel,source,groups) {

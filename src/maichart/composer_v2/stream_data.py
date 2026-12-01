@@ -746,7 +746,10 @@ class StreamDataset(ComposerV2Dataset):
         if sample_frames is not None:
             mel, semantic, semantic_right, semantic_weight, valid = sample_frames(seconds)
         else:
-            mel,semantic,valid=song.audio.sample(seconds)
+            sample = song.audio.sample
+            if training and levare:
+                sample = getattr(song.audio, 'sample_training_window', sample)
+            mel,semantic,valid=sample(seconds)
         summary=song.summary
         out=dict(input_ids=torch.tensor(ids),labels=torch.tensor(labels),token_weights=torch.tensor(weights),
             token_beats=torch.tensor(clocks,dtype=torch.float32),token_mask=torch.ones(len(ids),dtype=torch.bool),

@@ -50,7 +50,13 @@ def _json_hash(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
-def _interpolate(values, times, seconds):
+def _blend_frames(values, left, right, weight):
+    blended = np.asarray(values[left], dtype=np.float32) * (1. - weight[:, None])
+    blended += np.asarray(values[right], dtype=np.float32) * weight[:, None]
+    return blended
+
+
+def _interpolate(values, times, seconds, *, tensor_blocks=False):
     seconds = np.asarray(seconds, dtype=np.float64).reshape(-1)
     if not len(times):
         return np.zeros((len(seconds), values.shape[1]), dtype=np.float32)
@@ -58,9 +64,30 @@ def _interpolate(values, times, seconds):
     left = np.clip(right - 1, 0, len(times) - 1)
     right = np.clip(right, 0, len(times) - 1)
     weight = np.clip((seconds - times[left]) / np.maximum(times[right] - times[left], 1e-12), 0., 1.)
-    blended = np.asarray(values[left], dtype=np.float32) * (1. - weight[:, None])
-    blended += np.asarray(values[right], dtype=np.float32) * weight[:, None]
-    return blended.astype(np.float32)
+    if tensor_blocks and values.dtype == np.float16 and values.shape[1] == 1024 and len(seconds) >= 256:
+        # The training loader already runs PyTorch on the host. Its vectorized
+        # half conversion also works on read-only banks: the gathers own their
+        # storage. Bound the double temporaries and round once, as below.
+        import torch
+        output = np.empty((len(seconds), values.shape[1]), dtype=np.float32)
+        target = torch.from_numpy(output)
+        weights = torch.from_numpy(weight[:, None])
+        for first in range(0, len(seconds), 256):
+            block = slice(first, first + 256)
+            a = torch.from_numpy(values[left[block]]).double()
+            b = torch.from_numpy(values[right[block]]).double()
+            target[block].copy_(a.mul_(1. - weights[block]).add_(b.mul_(weights[block])))
+        return output
+    # Keep the two float64 interpolation buffers small, particularly for
+    # the 1024-channel MERT bank. Rounding still happens after the sum.
+    rows_per_block = max(1, 32768 // max(1, values.shape[1]))
+    if len(seconds) <= rows_per_block:
+        return _blend_frames(values, left, right, weight).astype(np.float32)
+    output = np.empty((len(seconds), values.shape[1]), dtype=np.float32)
+    for first in range(0, len(seconds), rows_per_block):
+        block = slice(first, first + rows_per_block)
+        output[block] = _blend_frames(values, left[block], right[block], weight[block])
+    return output
 
 
 @dataclass(frozen=True)
@@ -77,15 +104,21 @@ class AudioFeatures:
     def semantic_available(self):
         return self.identity['backend'] == 'mert'
 
-    def sample(self, seconds):
+    def _sample(self, seconds, *, tensor_blocks):
         seconds = np.asarray(seconds, dtype=np.float64).reshape(-1)
         if not np.isfinite(seconds).all():
             raise ValueError('Audio query times must be finite')
         mel = _interpolate(self.mel, self.mel_times_sec, seconds)
-        semantic = _interpolate(self.semantic, self.semantic_times_sec, seconds)
+        semantic = _interpolate(self.semantic, self.semantic_times_sec, seconds, tensor_blocks=tensor_blocks)
         valid = ((seconds >= 0.) & (seconds <= self.duration_sec)
                  & bool(self.semantic_available))
         return mel, semantic, valid
+
+    def sample(self, seconds):
+        return self._sample(seconds, tensor_blocks=False)
+
+    def sample_training_window(self, seconds):
+        return self._sample(seconds, tensor_blocks=self.semantic_available)
 
     def sample_for_training(self, seconds):
         """Read compact adjacent semantic frames for device-side interpolation."""
@@ -163,6 +196,9 @@ class AudioBankReference:
 
     def sample(self, seconds):
         return self._features().sample(seconds)
+
+    def sample_training_window(self, seconds):
+        return self._features().sample_training_window(seconds)
 
     def sample_for_training(self, seconds):
         return self._features().sample_for_training(seconds)

@@ -107,12 +107,18 @@ def check(root):
     (output['levare_plan_loss'] + output['levare_writer_pair_loss']).backward()
     for parameter in (model.levare_codes.weight, model.levare_code_scores.weight, model.levare_local_action.weight):
         assert torch.isfinite(parameter.grad).all() and parameter.grad.abs().sum() > 0
-    # Gradients from both the independent-code exercise and the editor must
-    # reach the same writer and audio weights when only extra reads are replayed.
+    # All replay policies must train the same writer and audio weights, also
+    # when the edit and independent-code exercises share this batch.
     from maichart.composer_v2.training_memory import configure
     gradients = {}
-    for mode in ('off', 'auxiliary'):
-        configure(model, mode, torch.device('cpu'))
+    for mode in ('off', 'auxiliary', 'local_audio', 'single_attention'):
+        if mode in ('local_audio', 'single_attention'):
+            # Exercise the automatic modes on a CPU-only development machine.
+            configure(model, 'on', torch.device('cpu'))
+            model.activation_checkpointing_scope = 'decoder'
+            model.auto_replay_mode = mode
+        else:
+            configure(model, mode, torch.device('cpu'))
         model.zero_grad(set_to_none=True)
         torch.manual_seed(127)
         result = model(training)
