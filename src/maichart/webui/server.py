@@ -30,7 +30,7 @@ from urllib.parse import parse_qs, quote, urlparse
 
 from maichart.generation.conditions import CONDITION_KEYS, GENERATION_DEFAULTS, GENERATION_SAMPLING_DEFAULTS
 from maichart.generation.music_plan import MUSIC_STRUCTURE_V3_PROFILE, is_music_structure
-from maichart.generation.model_compatibility import checkpoint_capabilities
+from maichart.generation.model_compatibility import COMPOSER_V2_SCHEMAS, checkpoint_capabilities
 from maichart.generation.miacode_native import engine_status
 from maichart.generation.timeline import serialize_tempo_map, tempo_map_fingerprint
 from maichart.generation.model import AUDIO_FEATURE_KEYS
@@ -87,7 +87,6 @@ EVENT_FAMILIES = frozenset({EVENT_MODEL_FAMILY, EVENT_CTX_MODEL_FAMILY})
 ONSET_PROFILES = frozenset({"auto", "none", "chart_onsets_v1"})
 LEGACY_MODEL_FAMILY = "legacy_frame_v2"
 COMPOSER_MODEL_FAMILY = "chart_composer_v1"
-COMPOSER_V2_MODEL_FAMILY = "chart_composer_v2"
 for _directory in (UPLOAD_ROOT, DATASET_ROOT, CONDITION_ROOT, GENERATED_ROOT):
     _directory.mkdir(parents=True, exist_ok=True)
 
@@ -165,7 +164,8 @@ class TaskState:
                           'recovery_budget', 'rollback_windows', 'accepted_with_conflicts_count', 'conflict_report')
                 brief = {k: report[k] for k in fields if k in report}
                 for key, names in (('phrase_search', ('ranking_policy', 'rank_policy')),
-                                   ('phrase_intent', ('status', 'requested', 'max_logit_shift')),
+                                   ('phrase_intent', ('status', 'requested', 'max_logit_shift', 'active_operations')),
+                                   ('levare_review', ('status', 'accepted_transactions')),
                                    ('music_gap_recovery', ('count',)),
                                    ('rhythm_structure', ('context_refreshes', 'refreshes_with_reference', 'mean_reference_score'))):
                     if isinstance(report.get(key), dict):
@@ -298,6 +298,8 @@ class WebUIHandler(BaseHTTPRequestHandler):
                                               "multi_dataset_training": True,
                                               "composer_training": True,
                                               "composer_v2_training": True,
+                                              "levare_v1_training": True,
+                                              "levare_v1_generation": True,
                                               "candidate_pools": True,
                                               "candidate_chart_review": True,
                                               'candidate_review_filters': True,
@@ -818,6 +820,12 @@ class WebUIHandler(BaseHTTPRequestHandler):
         checkpoint = _required_path(payload.get("checkpoint"), "checkpoint", must_exist=True)
         checkpoint_payload = _load_checkpoint_payload(checkpoint)
         model_family = _checkpoint_model_family(checkpoint_payload)
+        requested_family = payload.get("model_family")
+        if requested_family not in (None, model_family) and (
+            model_family in COMPOSER_V2_SCHEMAS
+            or isinstance(requested_family, str) and requested_family in COMPOSER_V2_SCHEMAS
+        ):
+            raise ValueError(f"请求模型族与检查点不符，检查点属于 {model_family}")
         if model_family == 'chart_stream_v1':
             from maichart.webui.stream_api import start
             form_payload = dict(payload); form_payload['model_family'] = model_family
@@ -828,9 +836,9 @@ class WebUIHandler(BaseHTTPRequestHandler):
             form_payload.setdefault("checkpoint", str(checkpoint))
             form_payload["model_family"] = model_family
             return start_form_task(self, "generate", form_payload, runtime=sys.modules[__name__])
-        if model_family == COMPOSER_V2_MODEL_FAMILY:
+        if model_family in COMPOSER_V2_SCHEMAS:
             from maichart.webui import composer_v2_api
-            return composer_v2_api.start_generate(self, {**payload, "checkpoint": str(checkpoint)}, runtime=sys.modules[__name__])
+            return composer_v2_api.start_generate(self, {**payload, "model_family": model_family, "checkpoint": str(checkpoint)}, runtime=sys.modules[__name__])
         if model_family == COMPOSER_MODEL_FAMILY:
             from maichart.webui import composer_api
             composer_payload = dict(payload)
@@ -1395,7 +1403,8 @@ class WebUIHandler(BaseHTTPRequestHandler):
         self._json_response({"task_id": task.task_id})
 
     def _start_train(self, payload: dict[str, Any]) -> None:
-        if payload.get("model_family") == COMPOSER_V2_MODEL_FAMILY:
+        family = payload.get("model_family")
+        if isinstance(family, str) and family in COMPOSER_V2_SCHEMAS:
             from maichart.webui import composer_v2_api
             return composer_v2_api.start_train(self, payload, runtime=sys.modules[__name__])
         if payload.get('model_family') == 'chart_stream_v1':
@@ -1770,6 +1779,10 @@ class WebUIHandler(BaseHTTPRequestHandler):
         # stale event model-family selection while the user pastes a new
         # song_form checkpoint; route by schema so the UI can explain the
         # mismatch and offer the correct controls in place.
+        requested_family = payload.get("model_family")
+        if isinstance(requested_family, str) and requested_family in COMPOSER_V2_SCHEMAS:
+            from maichart.webui import composer_v2_api
+            return composer_v2_api.inspect(self, payload)
         checkpoint_value = payload.get("checkpoint_path") or payload.get("checkpoint")
         if checkpoint_value:
             candidate = _resolve_path(str(checkpoint_value))
@@ -1778,7 +1791,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
                     detected_payload = _load_checkpoint_payload(candidate)
                 except (OSError, ValueError, RuntimeError, EOFError):
                     detected_payload = None
-                if detected_payload is not None and _checkpoint_model_family(detected_payload) == COMPOSER_V2_MODEL_FAMILY:
+                if detected_payload is not None and _checkpoint_model_family(detected_payload) in COMPOSER_V2_SCHEMAS:
                     from maichart.webui.composer_v2_api import inspection
                     return self._json_response(inspection(candidate))
                 if detected_payload is not None and _checkpoint_model_family(detected_payload) == 'chart_stream_v1':
@@ -1805,9 +1818,6 @@ class WebUIHandler(BaseHTTPRequestHandler):
                                    "can_generate": bool(result.get("valid")),
                                    "generation_entry": "/"})
                     return self._json_response(result)
-        if payload.get("model_family") == COMPOSER_V2_MODEL_FAMILY:
-            from maichart.webui import composer_v2_api
-            return composer_v2_api.inspect(self, payload)
         if payload.get('model_family') == 'chart_stream_v1':
             from maichart.webui.stream_api import start
             return start(self, 'inspect', payload, runtime=sys.modules[__name__])
@@ -1851,7 +1861,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
 
     def _inspect_manifest(self, payload: dict[str, Any]) -> None:
         source_preview = None
-        if _requested_model_family(payload) == COMPOSER_V2_MODEL_FAMILY and "training_source_preview" in payload:
+        if _requested_model_family(payload) in COMPOSER_V2_SCHEMAS and "training_source_preview" in payload:
             from .training_source_preview import inspect_training_sources
 
             try:
@@ -1983,6 +1993,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
                 "dataset_zip": {".zip"},
                 "checkpoint": {".pt", ".pth"},
                 "condition": {".json"},
+                "levare_preferences": {".json", ".jsonl"},
                 "maidata": {".txt", ".maidata"},
                 'review_bundle': {'.zip'},
             }
@@ -2933,7 +2944,7 @@ def _prepare_training_sources(payload: dict[str, Any], *, preview_root: Path | N
             raise ValueError("请先勾选本次联合训练的来源")
         prepare_options["mechanics_manifests"] = [str(_resolve_path(p)) for p in roles]
     if auto_quality_manifests is not None:
-        if _requested_model_family(payload) != COMPOSER_V2_MODEL_FAMILY:
+        if _requested_model_family(payload) not in COMPOSER_V2_SCHEMAS:
             raise ValueError("按来源采用自动体检仅适用于 Composer v2")
         if (not isinstance(auto_quality_manifests, list)
                 or any(not isinstance(value, str) or not value.strip() for value in auto_quality_manifests)):
@@ -2965,7 +2976,7 @@ def _prepare_training_sources(payload: dict[str, Any], *, preview_root: Path | N
                                           preview_audio_digest=preview_audio_digest, **prepare_options)
     preserved_cache_dir = (
         payload.get("cache_dir")
-        if family in {COMPOSER_MODEL_FAMILY, COMPOSER_V2_MODEL_FAMILY} and str(payload.get("cache_dir") or "").strip()
+        if family in ({COMPOSER_MODEL_FAMILY} | COMPOSER_V2_SCHEMAS.keys()) and str(payload.get("cache_dir") or "").strip()
         else None
     )
     result = dict(payload)
@@ -3078,8 +3089,8 @@ def _is_event_family(family: str | None) -> bool:
 
 def _requested_model_family(payload: dict[str, Any]) -> str:
     family = str(payload.get("model_family", EVENT_MODEL_FAMILY)).strip().lower()
-    if family not in EVENT_FAMILIES | {LEGACY_MODEL_FAMILY, "song_form_v1", "song_form_v2", "chart_stream_v1", COMPOSER_MODEL_FAMILY, COMPOSER_V2_MODEL_FAMILY}:
-        raise ValueError("model family 只能是 chart_stream_v1、chart_composer_v1、song_form_v2、song_form_v1、event_v1、event_ctx_v1 或 legacy_frame_v2")
+    if family not in EVENT_FAMILIES | {LEGACY_MODEL_FAMILY, "song_form_v1", "song_form_v2", "chart_stream_v1", COMPOSER_MODEL_FAMILY} | COMPOSER_V2_SCHEMAS.keys():
+        raise ValueError("model family 只能是 levare_v1、chart_composer_v2、chart_stream_v1、chart_composer_v1、song_form_v2、song_form_v1、event_v1、event_ctx_v1 或 legacy_frame_v2")
     return family
 
 
@@ -3478,7 +3489,7 @@ def _preprocess_args(payload: dict[str, Any], *, raw_root: Path, cache_dir: Path
                      model_family: str) -> list[str]:
     """Arguments for the preprocessing stage, shared by the two entry points."""
 
-    if _is_event_family(model_family) or model_family in {"song_form_v1", "song_form_v2", "chart_stream_v1", COMPOSER_MODEL_FAMILY, COMPOSER_V2_MODEL_FAMILY}:
+    if _is_event_family(model_family) or model_family in {"song_form_v1", "song_form_v2", "chart_stream_v1", COMPOSER_MODEL_FAMILY} | COMPOSER_V2_SCHEMAS.keys():
         # song_form consumes the event source manifest and exact chart/audio
         # caches. It must never invoke the legacy fixed-frame builder.
         args = [

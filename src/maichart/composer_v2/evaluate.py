@@ -42,7 +42,8 @@ def stable_checkpoint(path):
     if not inspection['valid']:
         raise ValueError(inspection['error'])
     return payload, dict(path=str(path), sha256=copied, sha256_before=before, sha256_after=after,
-                         stable_snapshot=True,epoch=inspection.get('epoch'),optimizer_steps=inspection.get('optimizer_steps'))
+                         stable_snapshot=True,epoch=inspection.get('epoch'),optimizer_steps=inspection.get('optimizer_steps'),
+                         model_family=inspection['family'])
 
 
 def overlap_audit(manifest, training_manifests):
@@ -149,12 +150,16 @@ def teacher_forced(args):
     from .codec import ComponentCodec
     from .conditions import resolve_condition
     from .data import _beats_at_seconds
-    from .model import ComposerV2, ComposerV2Config
-    from .stream_data import StreamDataset, collate_stream
+    from .model import ComposerV2Config, build_model
+    from .stream_data import collate_stream
+    from maichart.levare.family import dataset_type
     from .timing_metrics import phase_family,rhythm_profile
 
     torch.set_num_threads(args.cpu_threads)
     payload, checkpoint = stable_checkpoint(args.checkpoint)
+    family = payload['family']
+    if getattr(args, 'family', None) not in (None, family):
+        raise ValueError('评估时选择的模型族与检查点不同')
     config = ComposerV2Config.from_dict(payload['model_config'])
     if config.sequence_policy != 'continuous_events_v1':
         raise ValueError('This evaluator requires the continuous-events StreamDataset contract')
@@ -183,7 +188,7 @@ def teacher_forced(args):
         options['difficulty_scorer'] = scorer
     # Parsing is permitted, but evaluation must not populate any persistent chart cache.
     with patch('maichart.composer_v2.chart_cache.ChartCache.save', return_value=None):
-        dataset = StreamDataset(args.manifest, **options)
+        dataset = dataset_type(family)(args.manifest, **options)
     for song in dataset.songs:
         song.audio = store.load(song.audio_path)  # No prepare/build/fallback.
         duration = song.audio.duration_sec
@@ -194,7 +199,7 @@ def teacher_forced(args):
         song.end_beat = Fraction(str(float(_beats_at_seconds(song.clock, [duration])[0])))
         song.condition, song.condition_known = resolve_condition(
             song.level, policy=config.condition_policy, max_level=dataset.max_condition_level)
-    model = ComposerV2(config, codec).cpu().eval()
+    model = build_model(config, codec).cpu().eval()
     model.load_state_dict(payload['model_state_dict'], strict=True)
     probe_requested = getattr(args,'writing_probe',False)
     probe_enabled = probe_requested and hasattr(model,'local_writing')
@@ -422,6 +427,7 @@ def build_parser():
     sub = parser.add_subparsers(dest='command', required=True)
     teacher = sub.add_parser('teacher-forced')
     teacher.add_argument('--checkpoint', required=True)
+    teacher.add_argument('--family', choices=('chart_composer_v2', 'levare_v1'))
     teacher.add_argument('--manifest', required=True)
     teacher.add_argument('--cache-dir', default='cache/chart_composer_v2')
     teacher.add_argument('--training-manifest', action='append', default=[])

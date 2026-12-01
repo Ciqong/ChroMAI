@@ -37,12 +37,13 @@
       </nav>
 <section class="panel batch-generation-panel" id="batchGenerationPanel" hidden>
   <header class="batch-heading">
-    <div><h2>批量生成</h2><p class="muted">Composer v2 · 按歌曲顺序生成</p></div>
+    <div><h2>批量生成</h2><p class="muted">按歌曲顺序生成</p></div>
     <div class="batch-actions"><button type="button" id="batchPresetNew" class="secondary-button">保存预设</button><button type="button" id="batchPresetLibrary" class="secondary-button">预设库</button></div>
   </header>
   <section class="batch-shared" aria-labelledby="batchSharedHeading">
     <div class="batch-heading"><h3 id="batchSharedHeading">全批设置</h3><div class="batch-actions"><button type="button" id="batchCopyBase" class="secondary-button">从生成页复制设置</button><button type="button" id="batchEditBase" class="secondary-button">编辑基准参数</button></div></div>
-    <label class="field batch-checkpoint">共用模型路径<input id="batchCheckpoint" type="text" spellcheck="false" placeholder="填写 Composer v2 checkpoint 路径"></label>
+    <label class="field">模型族<select id="batchModelFamily"><option value="chart_composer_v2" selected>Composer v2</option><option value="levare_v1">Levare v1（实验）</option></select></label>
+    <label class="field batch-checkpoint">共用模型路径<input id="batchCheckpoint" type="text" spellcheck="false" placeholder="填写所选模型族的 checkpoint 路径"></label>
     <div id="batchLayers"></div>
   </section>
   <div class="batch-workspace">
@@ -254,7 +255,7 @@
 <p class="workflow-hint">首次建立模型选“从头训练”；延续同一次实验选“从断点继续”；更换精选数据或调整采样策略选“已有模型加强训练”。</p>
 <div class="form-grid">
   <label class="field span-2">模型族
-    <select id="modelFamily"><option value="chart_composer_v2" selected>Composer v2</option></select>
+    <select id="modelFamily"><option value="chart_composer_v2" selected>Composer v2</option><option value="levare_v1">Levare v1（实验）</option></select>
   </label>
   <label class="checkbox-field span-2">
     <input id="trainingCompatibility" type="checkbox" aria-controls="modelFamily" autocomplete="off">
@@ -460,7 +461,8 @@
     <label class="field">局部写法学习<select id="v2TrainFutureConfigurationPolicy"><option value="auto" selected>自动（新训练用 v3，已有 v3／v4 模型沿用原写法）</option><option value="audio_grid_v4">空拍与重音位置</option><option value="audio_writing_v4">乐句衔接与留白（实验）</option><option value="audio_writing_v3">动作走向与起手（v3）</option><option value="audio_writing_v2">音乐写法条件（v2 对照）</option><option value="ordered_future_v1">未来配置预判（旧版）</option><option value="off">关闭</option></select><small>先选「空拍与重音位置」测试取样修复。实验项额外学习实际落键后的出音间隔和动作。已有模型请选择微调及新输出目录。</small></label>
     <label class="field">写法学习权重<input id="v2TrainFutureConfigurationWeight" type="number" value="0.05" min="0" max="1" step="any" required><small>默认 0.05，控制真实谱面对写法预测的监督强度。生成时使用模型从音乐预测的结果。</small></label>
     <label class="field">盘面走势学习（实验）<select id="v2TrainSpatialPolicy"><option value="auto" selected>自动（沿用检查点，新模型关闭）</option><option value="off">关闭</option><option value="slide_geometry_v1">仅学习 Slide 轨迹</option><option value="disk_geometry_v1">Slide 轨迹与前文走势</option></select><small>从已有模型试用时请选择微调和新输出目录。前文走势帮助模型根据刚写出的配置选择下一处外键。</small></label>
-    <label class="field">编排构思学习（实验）<select id="v2TrainIntentPolicy"><option value="auto" selected>自动（新训练关闭，沿用检查点）</option><option value="off">关闭</option><option value="phrase_intent_v1">启用编排构思学习</option></select><small id="v2TrainIntentHelp">用真人谱面学习乐句走向，生成时据整首音乐和目标难度选构思。从已有模型启用时请选择微调和新输出目录。</small></label>
+    <label class="field" id="composerV2TrainIntentField">编排构思学习（实验）<select id="v2TrainIntentPolicy"><option value="auto" selected>自动（新训练关闭，沿用检查点）</option><option value="off">关闭</option><option value="phrase_intent_v1">启用编排构思学习</option></select><small id="v2TrainIntentHelp">用真人谱面学习乐句走向，生成时据整首音乐和目标难度选构思。从已有模型启用时请选择微调和新输出目录。</small></label>
+    <p class="field muted" id="levareTrainIntentNote" hidden>Levare v1 会从音乐和谱面学习全曲构思。</p>
     <label class="field">下一组动作预判（实验）<select id="v2TrainHandPlanPolicy"><option value="auto" selected>自动（沿用检查点，新模型关闭）</option><option value="contact_plan_v1">动作预判（原版）</option><option value="contact_memory_readout_v2">动作预判＋手顺读出</option><option value="contact_memory_v2">动作预判＋手顺读出与反馈</option><option value="off">关闭</option></select><small>手顺读出在每组写完后估计左右手和动作衔接。启用反馈后，下一组选择配置时可以引用它。已有连续事件模型可在新目录微调。</small></label>
     <label class="field" id="v2HandLimitField" hidden>手顺标注训练谱面上限<input type="number" id="v2TrainHandLabelLimit" min="0" step="1" placeholder="128"><small>0 为全量。上限只影响手顺弱标注，其余谱面仍按原用途学习。</small></label>
     <label class="field" id="v2HandWorkersField" hidden>手顺缓存并行进程<input type="number" id="v2TrainHandLabelWorkers" min="1" max="32" step="1" placeholder="自动，最多 4"><small>只在缓存缺失时启动。</small></label>
@@ -487,6 +489,13 @@
 </details>
 <details class="settings-section" data-advanced><summary>验证、性能与保存</summary><div class="settings-content"><div class="form-grid"><label class="field">前文纠错训练<select id="v2TrainTimingRecovery"><option value="auto" selected>自动（继承或使用当前默认）</option><option value="off">关闭</option><option value="causal_rhythm_v1">密集／稀疏前文纠错</option><option value="causal_layout_v2">节奏与配置衔接（实验）</option><option value="gesture_pairs_v1">同曲配置走势对照（实验）</option></select><small>自动在新训练和微调时使用节奏纠错，续训继承。「节奏与配置衔接」试写部分键位。「同曲配置走势对照」用真人谱里前文相同、后续写法不同的两处练习延续与转折。</small></label><label class="field">批次分组<select id="v2TrainBatchLayout"><option value="auto" selected>自动（新训练用完整长度，续训沿用）</option><option value="full_input_v1">按完整输入长度</option><option value="target_only_v1">按目标片段长度（旧版）</option></select><small>把长度接近的历史、参考和目标放在一起，减少补齐计算。续训调整批大小时选完整长度，并保持「批大小 × 梯度累积」不变。</small></label><label class="field">解码器 FlashAttention<select id="v2TrainDecoderFlashAttention"><option value="off" selected>关闭</option><option value="on">开启（支持的 CUDA 内核）</option></select><small>仅加速训练时的因果自注意力，音频注意力沿用原设置。</small></label><label class="field">合并注意力投影<select id="v2TrainAttentionProjectionPacking"><option value="auto" selected>自动（沿用检查点）</option><option value="off">关闭</option><option value="on">开启</option></select><small>合并训练时的 Q/K/V 矩阵计算。自动在从头训练和旧检查点上关闭。</small></label><label class="field">训练显存优化<select id="v2TrainActivationCheckpointing"><option value="auto" selected>自动（Windows 小显存显卡优化解码器）</option><option value="on">开启：全部重算，更省显存</option><option value="off">关闭：保留中间结果</option></select><small>减少训练时保存的中间结果，避免显存不足后借用内存拖慢速度。不改变 batch、训练目标或模型结构；可在断点续训时调整。</small></label><label class="field">CPU 计算线程<input id="v2TrainCpuThreads" type="number" min="1" value="2" required><small>限制训练与特征准备的 CPU 算子线程；默认2。</small></label><label class="field">训练设备<select id="v2TrainDevice"><option value="auto" selected>自动选择</option><option value="cuda">CUDA</option><option value="xpu">Intel 核显（XPU）</option><option value="cpu">CPU</option></select></label><label class="field">预热更新数<input id="v2TrainWarmupSteps" type="number" value="200" min="0" step="1" required></label><label class="field">最低学习率比例<input id="v2TrainMinLrRatio" type="number" value="0.1" min="0" max="1" step="0.01" required></label><label class="field">衰减结束步数（0 按轮数）<input id="v2TrainLrDecayEndStep" type="number" value="0" min="0" step="1" required><small>在该步降至最低学习率，随后保持。步数从本次训练起点算起，包含预热。</small></label><label class="field">验证最大批数<input id="v2TrainValidationMaxBatches" type="number" value="0" min="0" step="1" required><small>0 检查开发集的全部可评估片段。设置上限时，均匀覆盖不同歌曲和曲内位置。</small></label><label class="field">验证无改善早停（轮）<input id="v2TrainEarlyStoppingPatience" type="number" value="5" min="0" step="1" required><small>验证 loss 连续5轮未改善时结束训练，保留 best；0关闭。未启用验证时不生效。</small></label><label class="field">保存更新间隔<input id="v2TrainCheckpointIntervalSteps" type="number" value="500" min="1" step="1" required></label><label class="field">每隔多少轮保留检查点<input id="v2TrainSaveEvery" type="number" value="5" min="0" step="1" required><small>默认每5轮保留 composer_v2_epoch_NNN.pt，含优化器，可生成或断点续训；0关闭独立轮次备份。last、best和推理权重仍照常保存。</small></label><label class="field">日志间隔<input id="v2TrainLogInterval" type="number" value="20" min="1" step="1" required></label><label class="field">训练随机种子<input id="v2TrainSeed" type="number" value="0" min="0" step="1" required></label><label class="field">最大更新尝试数（0不限）<input id="v2TrainMaxSteps" type="number" value="0" min="0" step="1" required></label><label class="field">谱面限制（0不限）<input id="v2TrainLimitCharts" type="number" value="0" min="0" step="1" required></label></div></div></details></section>
 <section id="v2TrainFeedbackControls" data-training-family="chart_composer_v2"><details class="settings-section" open><summary><span>素材自动体检与人工反馈学习</span><small>检查硬冲突和音画偏移，试听需要复核的片段</small></summary><div class="settings-content">
+<fieldset data-training-family="levare_v1" hidden>
+  <legend>真人候选对照文件（可选）</legend>
+  <div class="form-grid">
+    <label class="field">选择 JSON 或 JSONL 文件<input id="levarePreferencesFile" type="file" accept=".json,.jsonl"><small id="levarePreferencesUploadStatus" role="status"></small></label>
+    <label class="field">候选对照文件路径<input id="levarePreferencesPath" type="text" spellcheck="false"><small id="levarePreferencesHelp">可以粘贴工作台的候选反馈文件路径。留空时关闭这项训练。</small></label>
+  </div>
+</fieldset>
 <div class="auto-audit-intro">
   <strong>素材自动体检</strong>
   <span>正式体检按所选规则处理硬冲突。疑似整谱偏移、微时差、高速连打、局部漂移和留白进入试听复核。人工标注优先用于相应范围。</span>
@@ -1281,10 +1290,17 @@
 <label class="field span-4">音频路径
             <textarea id="audioPath" class="path-input" rows="2" placeholder="上传后自动填写，也可粘贴本机绝对路径"></textarea>
           </label>
-<label class="field span-4">模型 checkpoint（根据 schema 自动选择生成路径）
+<label class="field span-4">生成模型族
+            <select id="generationModelFamily">
+              <option value="" selected>自动识别 checkpoint（默认）</option>
+              <option value="chart_composer_v2">Composer v2</option>
+              <option value="levare_v1">Levare v1（实验）</option>
+            </select>
+          </label>
+<label class="field span-4">模型 checkpoint
             <input id="checkpointFile" type="file" accept=".pt,.pth">
             <small id="checkpointUploadStatus">只加载自己训练或来源可信的 .pt；checkpoint 加载可能执行代码。</small>
-            <textarea id="checkpointPath" class="path-input" rows="3" placeholder="上传后自动填写，或粘贴 composer_v2_inference.pt / composer_v2_best.pt 的完整路径"></textarea>
+            <textarea id="checkpointPath" class="path-input" rows="3" placeholder="上传后自动填写，或粘贴 composer_v2_inference.pt 或 levare_v1_inference.pt 的完整路径"></textarea>
           </label>
 <label class="field span-2">生成设备 device
             <select id="generationDevice">
@@ -1340,7 +1356,7 @@
     </div>
   </details>
 
-  <p class="param-intro">导入音频与 Composer v2 模型即可写谱。你可以直接点选下方<strong>一键写谱预设</strong>，也可以按「节拍对准 → 写谱与手顺 → 实机防无理 → 采音与键型变化」四步微调。生成完成后点击页面顶部<strong>「谱面预览」</strong>即可在线试玩！</p>
+  <p class="param-intro">导入音频与检查点即可写谱。你可以直接点选下方<strong>一键写谱预设</strong>，也可以按「节拍对准 → 写谱与手顺 → 实机防无理 → 采音与键型变化」四步微调。生成完成后点击页面顶部<strong>「谱面预览」</strong>即可在线试玩！</p>
   <div class="preset-bar" aria-label="一键写谱预设">
     <div class="preset-bar-header"><strong>一键选择写谱模式：</strong><span>只修改下方设置，选好后点击底部「生成谱面」运行</span></div>
     <div class="preset-chip-row">
@@ -1374,9 +1390,10 @@
         <label class="checkbox-field" data-v2-phrase-search><input id="v2GenerateConfigurationRecovery" type="checkbox"><span>连续单键试写（实验）</span><small>默认关闭。单键连打持续很久且音乐变化时，省略部分重复前文，保留拍点和同拍数量，额外试写配置。采用后暂时停用谱面参考，直到旧前文滑出上下文。</small></label>
         <label class="checkbox-field" data-v2-phrase-search><input id="v2GenerateEosSuppression" type="checkbox"><span>抑制提前结束（EOS）</span><small>降低歌曲中途结束整谱的概率，接近音频尾部时逐渐减弱。曲尾最后 8 秒由模型正常收束。</small></label>
         <label class="checkbox-field" data-v2-phrase-search><input id="v2GenerateRecoverMusicGaps" type="checkbox"><span>修复曲中长空白</span><small>落音跳过持续有节奏的音乐时，重新采样下一组。保留安静段和长按、滑星占用的时间。</small></label>
-        <label class="field" data-v2-phrase-search>写完后自动精修薄弱段<select id="v2GenerateSelfRefine"><option value="off" selected>关闭（默认）</option><option value="worst_spans_v1">比较并重写少量片段（较慢）</option></select><small>对少量片段重新试写，比较手感与采音评分，并检查和前后配置是否冲突。</small></label>
-        <label class="field" data-v2-phrase-search>每次打草稿长度（拍）<input id="v2GeneratePhraseBeats" type="number" min="1" max="16" step="0.5" value="4" required><small>每次往前试写几拍来评估顺畅度，默认 4 拍即可。</small></label>
-        <label class="field" data-v2-phrase-search>每次定稿保留长度（拍）<input id="v2GeneratePhraseCommitBeats" type="number" min="0.5" max="16" step="0.5" value="2" required><small>试写 4 拍后先落笔定稿前 2 拍，再顺着往下写；不能超过左侧草稿长度。</small></label>
+        <label class="checkbox-field" data-generation-family="levare_v1" hidden><input id="v2GenerateLevareReview" type="checkbox" checked><span>生成后检查并改稿</span><small>检查完整草稿的配置衔接和可打性，尝试修改有问题的局部。</small></label>
+        <label class="field" data-v2-phrase-search data-v2-legacy-only>写完后自动精修薄弱段<select id="v2GenerateSelfRefine"><option value="off" selected>关闭（默认）</option><option value="worst_spans_v1">比较并重写少量片段（较慢）</option></select><small>对少量片段重新试写，比较手感与采音评分，并检查和前后配置是否冲突。</small></label>
+        <label class="field" data-v2-phrase-search data-v2-legacy-only>每次打草稿长度（拍）<input id="v2GeneratePhraseBeats" type="number" min="1" max="16" step="0.5" value="4" required><small>每次往前试写几拍来评估顺畅度，默认 4 拍即可。</small></label>
+        <label class="field" data-v2-phrase-search data-v2-legacy-only>每次定稿保留长度（拍）<input id="v2GeneratePhraseCommitBeats" type="number" min="0.5" max="16" step="0.5" value="2" required><small>试写 4 拍后先落笔定稿前 2 拍，再顺着往下写；不能超过左侧草稿长度。</small></label>
         <label class="field">生成张数（抽卡挑谱）<input id="v2GenerateCount" type="number" min="1" max="32" step="1" value="1" required><small>同一首歌一次生成 1–32 张完整谱面，完成后可在顶部预览下拉框里随时切换试玩对比。</small></label>
         <label class="field">多张同时运行数<input id="v2GenerateParallel" type="number" min="1" max="32" step="1" value="1" required disabled><small id="v2GenerateParallelHelp">生成多张时，可设置同时运行的张数。1为逐张生成；显存充裕可试 2。</small></label>
       </div>
@@ -2195,7 +2212,7 @@
           <h3>训练指标</h3>
           <p id="taskTrainingMetricsSource" class="muted"></p>
           <div id="taskTrainingMetricsGroups" class="task-training-metrics-grid"></div>
-          <p class="task-training-metrics-note">Composer v2 实时显示当前轮训练均值与每轮开发验证集 loss（按验证集择优保存 composer_v2_best.pt）。趋势只比较同一指标和模型合同的完整轮次；训练 loss 下降不代替实际成谱试玩检查。</p>
+          <p class="task-training-metrics-note">实时显示当前轮训练均值与每轮开发验证集 loss（按验证集择优保存 best 检查点）。趋势只比较同一指标和模型合同的完整轮次；训练 loss 下降不代替实际成谱试玩检查。</p>
         </section>
         <p id="taskLogPath" class="inline-status" hidden></p>
         <pre id="taskLogs" class="logs">暂无日志</pre>
@@ -2217,12 +2234,12 @@
   </main>
   <script src="/workspace_logs.js"></script>
   <script src="/chart_preview.js?v=20261122-generation-history"></script>
-  <script src="/app.js?v=generation-queue"></script>
-  <script src="/reference_tempo.js?v=20261119-tempo-history" onerror="document.getElementById('v2ReferenceBadge').textContent='请重启此 WebUI 服务后刷新'"></script>
-  <script src="/v2_intensity.js?v=20261123-local-tempo"></script>
+  <script src="/app.js?v=levare-review"></script>
+  <script src="/reference_tempo.js?v=levare-v1" onerror="document.getElementById('v2ReferenceBadge').textContent='请重启此 WebUI 服务后刷新'"></script>
+  <script src="/v2_intensity.js?v=levare-v1"></script>
   <script src="/review_exchange.js"></script>
   <script src="/candidate_feedback.js?v=20261122-generation-history"></script>
-  <script src="/workspace.js?v=20261127-hand-memory"></script>
-  <script src="/generation_queue.js"></script>
+  <script src="/workspace.js?v=levare-review"></script>
+  <script src="/generation_queue.js?v=levare-review"></script>
 </body>
 </html>

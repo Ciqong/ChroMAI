@@ -9,7 +9,8 @@ import threading
 from datetime import datetime, timezone
 
 from maichart.training.dataset_catalog import _write_json
-from .composer_v2_api import FAMILY, SCHEMA, prepare_generation
+from maichart.generation.model_compatibility import COMPOSER_V2_SCHEMAS
+from .composer_v2_api import prepare_generation
 
 KIND = 'composer_v2_generation_queue'
 TERMINAL = {'completed', 'failed', 'partial', 'cancelled'}
@@ -104,7 +105,9 @@ def start(handler, payload, *, runtime):
             task.error = '提交期间输入已变化'
         return handler._json_response(dict(valid=False, jobs=rows))
     with task.lock:
-        task.result.update(jobs=rows, model_family=FAMILY, manifest=str(manifest),
+        families = sorted({row["settings"]["model_family"] for row in rows})
+        task.result.update(jobs=rows, model_family=families[0] if len(families) == 1 else None,
+                           manifest=str(manifest),
                            created_at=datetime.now(timezone.utc).isoformat())
 
     def persist():
@@ -129,7 +132,8 @@ def start(handler, payload, *, runtime):
                         break
                     if checked:
                         child = runtime._create_task('composer_v2_generate')
-                        child.result.update(model_family=FAMILY, family=FAMILY, schema=SCHEMA, effective_settings=settings)
+                        family = settings["model_family"]
+                        child.result.update(model_family=family, family=family, schema=COMPOSER_V2_SCHEMAS[family], effective_settings=settings)
                         task.result['active_task_id'] = child.task_id
                 if not checked:
                     _update(task, index, status='failed', error='模型文件在排队期间已变化或移动，请用固定检查点重跑此曲')

@@ -41,7 +41,10 @@ class ComposerV2Config:
     spatial_policy: str = 'off'
     intent_policy: str = 'off'
     hand_plan_policy: str = 'off'
+    family: str = 'chart_composer_v2'
     def __post_init__(self):
+        if self.family not in ('chart_composer_v2','levare_v1') or self.family == 'levare_v1' and self.sequence_policy != 'continuous_events_v1':
+            raise ValueError('Invalid model family or sequence policy')
         from .hand_plan import CHOICES as HAND_PLANS
         if self.hand_plan_policy not in HAND_PLANS[1:] or (self.hand_plan_policy!='off' and self.sequence_policy!='continuous_events_v1'):
             raise ValueError('手顺预判需要连续事件模型及有效策略')
@@ -90,7 +93,11 @@ class ComposerV2Config:
         from .rhythm_structure import POLICIES
         if self.structure_policy not in POLICIES or (self.structure_policy != 'off' and self.sequence_policy != 'continuous_events_v1'):
             raise ValueError('Rhythm structure requires continuous events')
-    def to_dict(self):return asdict(self)
+    def to_dict(self):
+        value = asdict(self)
+        if self.family == 'chart_composer_v2':
+            value.pop('family')
+        return value
     @classmethod
     def from_dict(cls,value):return cls(**{'condition_policy':'level_only_v1','sequence_policy':'window_v1','audio_layers':2,
                                          'attention_normalization':'off',**value})
@@ -162,7 +169,7 @@ class Attention(nn.Module):
         return tuple(self.split(part) for part in F.linear(value,*self._inference_qkv).chunk(3,dim=-1))
 
     def forward(self,query,memory=None,*,kv=None,key_mask=None,causal=False,past_length=0,query_beats=None,key_beats=None,
-                projected_query=None, key_normalized=False, prepared_mask=None):
+                projected_query=None, key_normalized=False, prepared_mask=None, recompute_normalization=True):
         if projected_query is not None:
             q=projected_query
             k,v=kv
@@ -191,12 +198,12 @@ class Attention(nn.Module):
             # Fixed RMS normalization bounds content logits by sqrt(dim).
             # Recompute normalization and attention together so long batches
             # do not retain both raw and normalized Q/K buffers per layer.
-            if torch.is_grad_enabled() and q.is_cuda:
+            if torch.is_grad_enabled() and q.is_cuda and recompute_normalization:
                 from torch.utils.checkpoint import checkpoint
                 attended = checkpoint(_normalized_attention, q, k, v, mask, implicit_causal, biased_training,
                                       use_reentrant=False, preserve_rng_state=False)
             else:
-                attended = _normalized_attention(q, k, v, mask, implicit_causal, False)
+                attended = _normalized_attention(q, k, v, mask, implicit_causal, biased_training)
         elif biased_training:
             from torch.utils.checkpoint import checkpoint
             # Recompute only attention probabilities rather than retaining an
@@ -654,6 +661,8 @@ class ComposerV2(nn.Module):
         weight=self.token_weight() if structured else self.embedding.weight
         x=(F.embedding(value,weight,padding_idx=self.codec.pad_id) if structured else self.embedding(value))*math.sqrt(self.config.d_model)
         x=x+positions(index,self.config.d_model)+positions(beats,self.config.d_model)
+        if self.config.family == 'levare_v1':
+            x = self.read_intentions(x, beats, batch, cache, start)
         writing_tiles=None
         if hasattr(self,'paired_music'):
             offset=int(batch.get('paired_music_start',0))
@@ -689,23 +698,35 @@ class ComposerV2(nn.Module):
         if hasattr(self,'intensity'):
             x=x+self.intensity(cache['curve_context'],batch,start=start)
         step_token=batch.get('single_step_token') if use_cache and value.numel()==1 else None
+        edit_inputs = cache.get('edit_input_features')
         rim_features=None
         if use_spatial_history and hasattr(self, 'spatial_history'):
-            spatial_state=state.setdefault('spatial', {}) if use_cache else None
-            spatial_frame=self.spatial_history.scan(value,beats,batch['token_mask'][:,start:],
-                                                    start=start,state=spatial_state)
-            if step_token not in self.spatial_history.timing_only_ids:
-                single_cpu=use_cache and value.device.type=='cpu' and value.numel()==1
-                spatial_context,rim_features=self.spatial_history.features(spatial_frame,beats,single_cpu=single_cpu,
-                    context_only=step_token is not None and step_token not in self.spatial_history.rim_kind_ids)
-                if spatial_context is not None:
-                    x=x+self.spatial_history.context(spatial_context.to(x.dtype))
+            if edit_inputs is not None and 'disk' in edit_inputs:
+                spatial_context, rim_features = edit_inputs['disk']
+            else:
+                spatial_state=state.setdefault('spatial', {}) if use_cache else None
+                frame=self.spatial_history.scan(value,beats,batch['token_mask'][:,start:],
+                                                start=start,state=spatial_state)
+                spatial_context = None
+                if step_token not in self.spatial_history.timing_only_ids:
+                    single_cpu=use_cache and value.device.type=='cpu' and value.numel()==1
+                    spatial_context,rim_features=self.spatial_history.features(frame,beats,single_cpu=single_cpu,
+                        context_only=step_token is not None and step_token not in self.spatial_history.rim_kind_ids)
+                if edit_inputs is not None:
+                    edit_inputs['disk'] = spatial_context, rim_features
+            if spatial_context is not None:
+                x=x+self.spatial_history.context(spatial_context.to(x.dtype))
         x=self.dropout(x);condition=cache['condition'] if 'condition' in cache else self.condition_context(batch)
         groups=None
         if 'tile_ids_cpu' in batch:
             tiles=batch.get('local_tile_ids_cpu', batch['tile_ids_cpu'])
-            groups=(int(tiles[0][start]) if use_cache and ids.size(0)==1
-                    and length-start==1 and tiles[0][start]>=0 else query_groups(tiles,start,ids.device))
+            if edit_inputs is not None and 'groups' in edit_inputs:
+                groups = edit_inputs['groups']
+            else:
+                groups=(int(tiles[0][start]) if use_cache and ids.size(0)==1
+                        and length-start==1 and tiles[0][start]>=0 else query_groups(tiles,start,ids.device))
+                if edit_inputs is not None:
+                    edit_inputs['groups'] = groups
         runtime=getattr(self,'_decoder_runtime',None)
         accelerated=(runtime.step(x,condition,beats,batch['token_mask'],cache,state,groups)
                      if runtime is not None and use_cache else None)
@@ -935,3 +956,10 @@ class ComposerV2(nn.Module):
             objective=(objective*main_mass+AUX_WEIGHT*hand_sum)/total
             metrics.update(loss=objective.detach(),hand_plan_sum=hand_sum.detach(),hand_plan_mass=hand_mass.detach())
         return objective,metrics
+
+
+def build_model(config, codec):
+    if config.family == 'levare_v1':
+        from maichart.levare.model import Levare
+        return Levare(config, codec)
+    return ComposerV2(config, codec)

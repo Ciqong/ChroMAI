@@ -272,22 +272,31 @@ def serialize(rates,song,**metadata):
 
 @torch.inference_mode()
 def predict(args):
-    from .checkpoint import read
+    from .checkpoint import inspect_payload, read
     from .codec import ComponentCodec
-    from .model import ComposerV2,ComposerV2Config
+    from .model import ComposerV2Config, build_model
     from .generate import prepare_inputs
     from .data import ComposerV2Song,_beats_at_seconds
     from .conditions import resolve_generation_condition
-    from .stream_data import StreamDataset,collate_stream
+    from .stream_data import collate_stream
+    from maichart.levare.family import dataset_type
     from maichart.tempo_clock import TempoClock
     from fractions import Fraction
     if args.device not in ('auto','cuda','cpu'):raise ValueError('Invalid curve prediction device')
-    payload=read(args.checkpoint);config=ComposerV2Config.from_dict(payload['model_config'])
+    payload = read(args.checkpoint)
+    inspection = inspect_payload(payload)
+    if not inspection['can_generate']:
+        raise ValueError(inspection['error'])
+    family = inspection['family']
+    if getattr(args, 'family', None) not in (None, family):
+        raise ValueError('预测强度曲线时选择的模型族与检查点不同')
+    config = ComposerV2Config.from_dict(inspection['model_config'])
     if config.intensity_policy!=POLICY:raise ValueError('此检查点尚未训练强度曲线，请新建训练或在新目录微调')
     device=args.device if args.device!='auto' else 'cuda' if torch.cuda.is_available() else 'cpu'
     from .inference_runtime import configure_threads
     cpu_runtime=configure_threads(args.cpu_threads,device)
-    model=ComposerV2(config,ComponentCodec.from_dict(payload['codec']));model.load_state_dict(payload['model_state_dict'])
+    model = build_model(config, ComponentCodec.from_dict(payload['codec']))
+    model.load_state_dict(payload['model_state_dict'], strict=True)
     model=model.to(device).eval()
     tempo,first,timing,audio=prepare_inputs(args,config,device)
     clock=TempoClock(tempo,first)
@@ -296,7 +305,8 @@ def predict(args):
         Fraction(str(float(_beats_at_seconds(clock,[audio.duration_sec])[0]))),condition,audio=audio,condition_known=known)
     song.summary=dict(audio.summary(160));song.summary['beats']=_beats_at_seconds(clock,song.summary['times_sec'])
     # Reuse precisely the normal generator's audio encoding and condition path.
-    data=StreamDataset.__new__(StreamDataset)
+    dataset = dataset_type(family)
+    data = dataset.__new__(dataset)
     data.future_configuration_policy=getattr(model.config,'future_configuration_policy','off')
     data.codec=model.codec;data.max_tokens=config.max_tokens;data.history_beats=config.history_beats
     data.window_beats=config.window_beats;data.future_beats=config.future_beats;data.intensity_policy=POLICY
@@ -309,7 +319,7 @@ def predict(args):
     # Curve prediction itself does not need the phase-readout branch.
     batch['onset_strength']=0.
     rates=model.encode_audio(batch)['curve_rates'][0]
-    profile=serialize(rates,song,checkpoint=str(args.checkpoint),condition=report,timing=timing,cpu_runtime=cpu_runtime,
+    profile=serialize(rates,song,checkpoint=str(args.checkpoint),model_family=family,condition=report,timing=timing,cpu_runtime=cpu_runtime,
                       checkpoint_epoch=(payload.get('training_state') or {}).get('epoch'))
     validate_profile(profile)
     output=Path(args.output);output.parent.mkdir(parents=True,exist_ok=True)

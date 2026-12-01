@@ -234,6 +234,10 @@ def _trial_search(sampler, target, prefix, guard, primary, *, args, song, tempo,
         after = max(after, after_floor)
     start = max(Fraction(0), after)
     stop = min(end, start + look)
+    dataset = getattr(sampler, 'dataset', None)
+    if getattr(dataset, 'levare_stream', False):
+        stop, commit_until = dataset.trial_bounds(song, max(start, primary[0].beat), end)
+        commit = commit_until - start
     attempts = min(4, max(1, int(getattr(args, 'window_retries', 16))))
     skeleton = []
     trials = []
@@ -394,6 +398,11 @@ def _trial_search(sampler, target, prefix, guard, primary, *, args, song, tempo,
             score, components = rank(prefix, [r[0] for r in rows], song, tempo, start, stop,
                                      motion_cache=motion_cache, policy=policy, score_scope=score_scope,
                                      rows=rows, probabilities=probabilities)
+            if getattr(dataset, 'levare_stream', False):
+                from maichart.levare.review import rank_motion
+                penalty = rank_motion(prefix, [r[0] for r in rows], tempo, song, start, stop, motion_cache)
+                components = {**components, 'levare_hand_path_penalty': penalty}
+                score -= penalty
             work['rank_sec'] += time.perf_counter() - call_began
         trials.append(dict(rows=rows, guard_chain=guard_chain, complete=complete, ended=ended, reason=reason,
                            score=score, components=components, skipped=False,

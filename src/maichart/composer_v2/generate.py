@@ -29,6 +29,7 @@ def parser():
     from .defaults import GENERATION_DEFAULTS
     from .tempo import read_tempo_map_argument
     result = argparse.ArgumentParser(description=__doc__)
+    result.add_argument("--family", choices=("chart_composer_v2","levare_v1"))
     for name in ('checkpoint', 'audio', 'output'):
         result.add_argument('--' + name, required=True)
     result.add_argument('--cache-dir', default='cache/chart_composer_v2')
@@ -78,6 +79,8 @@ def parser():
     from .self_refine import SELF_REFINE_POLICIES
     result.add_argument('--self-refine',choices=SELF_REFINE_POLICIES,default=GENERATION_DEFAULTS['self_refine'],
         help='Experimental post-generation worst-span resampling under full suffix EventGuard check')
+    result.add_argument('--no-levare-review', dest='levare_review', action='store_false',
+        help='Keep the first draft from a Levare checkpoint for comparison')
     result.add_argument('--candidates', type=int, choices=(1, 2, 4), default=GENERATION_DEFAULTS['candidates'])
     from .phrase_search import PHRASE_MODES, RANK_POLICIES
     result.add_argument('--phrase-search', choices=('auto',*PHRASE_MODES), default='auto',
@@ -86,6 +89,8 @@ def parser():
         help='auto: music_flow_v1 on continuous models and comfort_v1 on window models; music_flow_v1 compares selected attacks and relative accents; music_plan_v1 also compares predicted local motions')
     result.add_argument('--intent-mode', choices=('auto', 'off'), default='auto',
         help='Use the checkpoint’s learned phrase intent when available, or disable it for a comparison run')
+    result.add_argument('--intent-strength', type=float, default=1.,
+        help='Scale checkpoint phrase-intent feedback between zero and one')
     result.add_argument('--phrase-beats',type=float,default=GENERATION_DEFAULTS['phrase_beats'])
     result.add_argument('--phrase-commit-beats',type=float,default=GENERATION_DEFAULTS['phrase_commit_beats'])
     result.add_argument('--count', type=int, default=GENERATION_DEFAULTS['count'], help='Number of complete charts with independent consecutive seeds')
@@ -410,6 +415,8 @@ def generate(args, *, model_override=None, payload_override=None, audio_store_ov
     progress.update(force=True,stage='loading_checkpoint' if payload_override is None else 'generating')
     strength=getattr(args,'intensity_strength',1.)
     if not math.isfinite(strength) or not 0<=strength<=1:raise ValueError('intensity_strength must be in 0–1')
+    strength=getattr(args,'intent_strength',1.)
+    if not math.isfinite(strength) or not 0<=strength<=1:raise ValueError('intent_strength must be in 0–1')
     from .tail_guard import playability_options
     guard_settings = playability_options(args)
     from .forward_feasibility import validate_forward_feasibility
@@ -424,7 +431,7 @@ def generate(args, *, model_override=None, payload_override=None, audio_store_ov
     if device=='auto':device='cuda' if torch.cuda.is_available() else 'cpu'
     from .inference_runtime import configure_threads
     args.cpu_runtime=configure_threads(getattr(args,'cpu_threads',0),device,getattr(args,'cpu_parallelism',1))
-    from .model import ComposerV2Config, ComposerV2
+    from .model import ComposerV2Config, build_model
     if args.temperature < 0 or not 0 < args.top_p <= 1:
         raise ValueError('temperature must be nonnegative and top_p in (0,1]')
     if args.max_events < 0 or getattr(args, 'window_retries', 16) < 1 or getattr(args, 'rollback_windows', 2) < 0:
@@ -442,6 +449,8 @@ def generate(args, *, model_override=None, payload_override=None, audio_store_ov
     if audit and payload_override is None and file_digest(args.checkpoint)!=digest:
         raise ValueError('Checkpoint changed during audit loading; use an epoch snapshot or retry')
     inspected = inspect_payload(payload)
+    if getattr(args,'family',None) and args.family != inspected.get('family'):
+        raise ValueError('生成时选择的模型族与检查点不同')
     if not inspected['can_generate']:
         raise ValueError(inspected['error'])
     checkpoint_info=dict(path=str(Path(args.checkpoint).resolve()),optimizer_steps=inspected['optimizer_steps'],
@@ -506,7 +515,7 @@ def generate(args, *, model_override=None, payload_override=None, audio_store_ov
     bpm=float(tempo[0].bpm)
     clock = TempoClock(tempo, first)
     progress.update(force=True,stage='loading_model' if model_override is None else 'generating')
-    model = model_override if model_override is not None else ComposerV2(config, codec)
+    model = model_override if model_override is not None else build_model(config, codec)
     if model_override is None:
         model.load_state_dict(payload['model_state_dict'], strict=True)
     if hasattr(model,'hand_memory'):

@@ -303,7 +303,8 @@ class StreamDataset(ComposerV2Dataset):
                 tokens += length
                 end += 1
                 # This boundary adds no synthetic note, rest or EOS.
-                if self._evidence_v2() and song.points[end - 1].beat >= origin + self.window_beats:
+                if (not getattr(self, 'levare_stream', False) and self._evidence_v2()
+                        and song.points[end - 1].beat >= origin + self.window_beats):
                     break
             if end == begin:
                 raise ValueError(f'One whole event exceeds target budget: {song.source_path}, {song.points[begin].beat}')
@@ -500,6 +501,10 @@ class StreamDataset(ComposerV2Dataset):
                      reference_start=_SELECT_REFERENCE,_prefix_end=None,context_recent_beats=None,
                      _reference_index=None,history_exclude=(),_track_intent_overlap=False):
         cursor=Fraction(cursor);boundary=max(Fraction(0),cursor-self.history_beats)
+        levare = getattr(self, 'levare_stream', False)
+        levare_reference = levare and reference_start is _SELECT_REFERENCE and not history_exclude
+        if levare:
+            boundary = self.history_boundary(points, _prefix_end)
         if _prefix_end is None:
             known = list(points)
             if any(p.beat > cursor for p in known):
@@ -526,8 +531,8 @@ class StreamDataset(ComposerV2Dataset):
             second=song.clock.at(at)
             return {Fraction(m['source_beat']) for m in state._candidate_markers(second)
                 if m['source_beat']<=cursor and float(m['end_second'])>second}
-        older=active_sources(boundary)
         active_carry_sources=active_sources(cursor)
+        older=active_carry_sources if levare else active_sources(boundary)
         if history_exclude:
             history=[p for p in history if p.beat not in history_exclude or p.beat in active_carry_sources]
         carry = []
@@ -549,25 +554,31 @@ class StreamDataset(ComposerV2Dataset):
                 candidate = codec.encode_points(shortened)
                 if 5 + len(carry_ids) + len(candidate) <= budget:
                     shortened_ids = candidate
-        if shortened_ids is None and _reference_index is not None:
+        if levare:
+            reference_start = None
+        elif shortened_ids is None and _reference_index is not None:
             reference_start = self._reference_argument(_reference_index)
         structured=self._structured()
         zero_unmarked = (song.quality or {}).get('unmarked_weight') == 0
         if shortened_ids is not None or (zero_unmarked and getattr(self, 'reviewed_reference_policy', 'approved_only') == 'off'):
             reference_start=None
         aligned=None
-        if structured:
+        if structured and not levare:
             aligned=self._selected_reference(song,cursor) if reference_start is _SELECT_REFERENCE else reference_start
             reference_start=None
         legacy_aligned=None
-        if not structured and reference_start is _SELECT_REFERENCE:
+        if not levare and not structured and reference_start is _SELECT_REFERENCE:
             if getattr(self,'reference_selection','model')=='aligned':
                 reference_start = self._aligned_legacy_start(song, cursor)
                 legacy_aligned = self._last_aligned
             else:
                 reference_start = self._reference_stream(song, known, cursor, prefix_end=_prefix_end)
         reference = []
-        if reference_start is not None:
+        if levare_reference:
+            reference = self.repeat_reference(song, known, cursor, boundary, _prefix_end)
+            if reference:
+                reference_start = reference[0].beat
+        if not levare and reference_start is not None:
             if _prefix_end is None:
                 stop = min(reference_start + self.window_beats, boundary)
                 reference = [p for p in known if reference_start <= p.beat < stop]
@@ -616,7 +627,7 @@ class StreamDataset(ComposerV2Dataset):
         reference_ids = codec.encode_points(reference)
         prefix_length = 5 + len(carry_ids) + len(history_ids) + len(reference_ids)
         if prefix_length > budget:
-            if not structured:
+            if not structured and not levare:
                 prefix_length -= len(reference_ids)
                 reference_ids = []
             kept_start = 0
@@ -629,7 +640,7 @@ class StreamDataset(ComposerV2Dataset):
                     carried_beats.add(removed.beat)
                 else:
                     prefix_length -= len(codec.encode_points([removed]))
-            if structured and prefix_length > budget and aligned is not None:
+            if prefix_length > budget and (levare or (structured and aligned is not None)):
                 # A trusted reference outranks the oldest history, not mandatory carry.
                 prefix_length -= len(reference_ids)
                 reference_ids = [];aligned=None;reference_start=None
@@ -708,15 +719,24 @@ class StreamDataset(ComposerV2Dataset):
         local_lookup = {anchor: index for index, anchor in enumerate(local_anchors)}
         # Adjacent query tiles overlap heavily. Read/project each source frame
         # once; gather the small learned vectors into independent encoder tiles.
-        relative=np.arange(-48,(self.future_beats+2)*24,dtype=np.int64)
-        all_ticks=np.asarray(local_anchors)[:,None]*24+relative[None,:]
-        ticks=np.unique(all_ticks);tile_frames=np.searchsorted(ticks,all_ticks)
-        seconds=song.clock.at_floats(ticks/24.)
+        if levare:
+            local_beats, tile_frames, seconds = self.local_frames(song, local_anchors)
+        else:
+            relative=np.arange(-48,(self.future_beats+2)*24,dtype=np.int64)
+            all_ticks=np.asarray(local_anchors)[:,None]*24+relative[None,:]
+            ticks=np.unique(all_ticks);tile_frames=np.searchsorted(ticks,all_ticks)
+            local_beats=all_ticks/24.
+            seconds=song.clock.at_floats(ticks/24.)
         envelope=None
         if structured:
             from .rhythm_structure import onset_envelope
-            envelope=onset_envelope(song.audio,song.clock,ticks/24.)
-        sample_frames = getattr(song.audio, 'sample_for_training', None) if training else None
+            if levare:
+                from .data import _beats_at_seconds
+                envelope_beats = _beats_at_seconds(song.clock, seconds)
+            else:
+                envelope_beats = ticks / 24.
+            envelope=onset_envelope(song.audio,song.clock,envelope_beats)
+        sample_frames = getattr(song.audio, 'sample_for_training', None) if training and not levare else None
         if sample_frames is not None:
             mel, semantic, semantic_right, semantic_weight, valid = sample_frames(seconds)
         else:
@@ -729,7 +749,7 @@ class StreamDataset(ComposerV2Dataset):
             bank_audio=torch.as_tensor(mel,dtype=torch.float32),bank_semantic=torch.as_tensor(semantic),
             bank_semantic_mask=torch.as_tensor(valid,dtype=torch.bool),
             tile_frames=torch.tensor(tile_frames,dtype=torch.long),
-            local_beats=torch.tensor(all_ticks/24.,dtype=torch.float32),
+            local_beats=torch.tensor(local_beats,dtype=torch.float32),
             local_mask=torch.as_tensor(((seconds>=0)&(seconds<=song.audio.duration_sec))[tile_frames],dtype=torch.bool),
             condition=torch.as_tensor(song.condition),condition_known=torch.as_tensor(song.condition_known if song.condition_known is not None else [True]+[False]*15),
             sample_weight=torch.tensor(float((song.quality or {}).get('weight',1.))),
@@ -789,9 +809,12 @@ class StreamDataset(ComposerV2Dataset):
         if getattr(self,'future_configuration_policy','off') in AUDIO_WRITING_POLICIES:
             out.update(self.writing_features(song,anchors))
         from .hand_memory import POLICIES as MEMORY_POLICIES
-        if getattr(self,'hand_plan_policy','off') in MEMORY_POLICIES:
+        if levare or getattr(self,'hand_plan_policy','off') in MEMORY_POLICIES:
             from .hand_timeline import Timeline
-            out['hand_timeline']=torch.from_numpy(Timeline(codec,song.clock).extend(ids))
+            out['hand_timeline']=torch.from_numpy(Timeline(codec,song.clock,
+                target_cursor=cursor if levare else None).extend(ids))
+        if levare:
+            self.add_stream_evidence(out, song, clocks)
         if _track_intent_overlap:
             reference_spans = []
             if aligned is not None:
@@ -1029,4 +1052,7 @@ def collate_stream(items):
     if any('intent_phrase_bounds' in item for item in items):
         from .intent_data import collate as collate_intent
         collate_intent(items, out)
+    if 'levare_token_seconds' in items[0]:
+        from maichart.levare.data import collate_evidence
+        collate_evidence(items, out)
     return out

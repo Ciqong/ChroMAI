@@ -9,12 +9,12 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 from maichart.portable_paths import material_path
+from maichart.generation.model_compatibility import COMPOSER_V2_FAMILY, COMPOSER_V2_SCHEMAS, LEVARE_V1_FAMILY
 from maichart.composer_v2 import intent_policy, spatial_policy
 from maichart.composer_v2 import hand_plan
 from .composer_api import _path, _int, _float, _arg
 
-FAMILY = "chart_composer_v2"
-SCHEMA = "maichart-composer-v2-checkpoint-v1"
+FAMILY = COMPOSER_V2_FAMILY
 API_CONTRACT = "composer_v2_continuous_events_v3"
 from maichart.composer_v2.defaults import (
     DEFAULT_TEMPO_DETECTION, TEMPO_DETECTION_CHOICES,
@@ -28,20 +28,28 @@ from maichart.composer_v2.defaults import (
 def inspection(path):
     from maichart.composer_v2.checkpoint import inspect as inspect_checkpoint
     result = dict(inspect_checkpoint(path))
-    if result.get("schema") not in {None, SCHEMA} or result.get("family") not in {None, FAMILY}:
-        result.update(valid=False, can_resume=False, can_init=False,
-                      error="Composer v2 schema/family mismatch", errors=["Composer v2 schema/family mismatch"])
-    result.update(path=str(path), model_family=FAMILY, generation_entry="/")
-    result.setdefault("family", FAMILY)
+    family = result.get("family") or FAMILY
+    result.update(path=str(path), model_family=family, generation_entry="/")
+    result.setdefault("family", family)
     result.setdefault("errors", [result["error"]] if result.get("error") else [])
     return result
 
+def _inspect_for_family(path, family):
+    result = inspection(path)
+    if result.get("model_family", FAMILY) != family:
+        reason = f"检查点属于 {result.get('model_family')}，当前选择 {family}"
+        result.update(valid=False, can_resume=False, can_init=False, can_train=False,
+                      can_generate=False, error=reason, errors=[reason])
+    return result
+
+
 def inspect(handler,payload):
+    family = _family(payload)
     path = _path(payload.get("checkpoint") or payload.get("checkpoint_path"), "checkpoint", exists=True)
     try:
-        result = inspection(path)
+        result = _inspect_for_family(path, family)
     except Exception as exc:
-        result = dict(valid=False,model_family=FAMILY,path=str(path),error=str(exc),errors=[str(exc)])
+        result = dict(valid=False,model_family=family,path=str(path),error=str(exc),errors=[str(exc)])
     if result.get('can_resume'):
         try:
             _, manifest_data = _saved_manifest(result.get('args') or {})
@@ -54,8 +62,12 @@ def inspect(handler,payload):
     handler._json_response(result)
 
 def _family(payload):
-    if payload.get("model_family") not in {None,FAMILY}:
-        raise ValueError(f"此接口只接受 {FAMILY}")
+    family = payload.get("model_family")
+    if family is None:
+        return FAMILY
+    if not isinstance(family, str) or family not in COMPOSER_V2_SCHEMAS:
+        raise ValueError(f"此接口只接受 {FAMILY} 或 {LEVARE_V1_FAMILY}")
+    return family
 
 def _integer(payload,key,default,minimum=0):
     value=payload.get(key,default)
@@ -192,13 +204,15 @@ def _estimate_model(payload, mode):
     import torch
     from maichart.composer_v2.defaults import ENCODER_DEFAULTS
     from maichart.composer_v2.intensity import resolve_policy as resolve_intensity
-    from maichart.composer_v2.model import ComposerV2, ComposerV2Config
+    from maichart.composer_v2.model import ComposerV2Config, build_model
     from maichart.composer_v2.music_policy import resolve_policy as resolve_music
     from maichart.composer_v2.onset_policy import resolve_policy as resolve_onset
     from maichart.composer_v2.rhythm_structure import resolve_policy as resolve_structure
     from maichart.composer_v2.stream_codec import StreamCodec
     from maichart.composer_v2.train import configure_trainable_parameters, resolve_training_policy
 
+    family = _family(payload)
+    payload = _levare_training_options(payload, family, mode) if mode != "generate" else payload
     saved = None
     if mode == "fresh":
         defaults = {**TRAIN_DEFAULTS, **ENCODER_DEFAULTS}
@@ -208,13 +222,15 @@ def _estimate_model(payload, mode):
                         "audio_layers", "song_layers", "ticks_per_beat", "window_beats", "max_tokens")
         }
         dimensions.update({key: _integer(payload, key, defaults[key]) for key in ("history_beats", "future_beats")})
-        config = ComposerV2Config(**dimensions,
+        config = ComposerV2Config(**dimensions, family=family,
             audio_backend=_choice(payload, "audio_backend", defaults["audio_backend"], ('native', 'mert')))
     else:
         saved = payload.get("model_config")
         if not isinstance(saved, dict):
             raise ValueError("请先检查 Composer v2 checkpoint")
         config = ComposerV2Config.from_dict(saved)
+        if config.family != family:
+            raise ValueError(f"模型结构与所选模型族 {family} 不符")
 
     intent = config.intent_policy
     scope = 'all'
@@ -263,7 +279,7 @@ def _estimate_model(payload, mode):
     codec = StreamCodec.fit((), ticks_per_beat=ticks)
     vocab_size = codec.vocab_size if mode == "fresh" else _integer(payload, "vocab_size", 0, minimum=1)
     with torch.device("meta"):
-        model = ComposerV2(replace(config, layers=2, audio_layers=1, song_layers=1), codec)
+        model = build_model(replace(config, layers=2, audio_layers=1, song_layers=1), codec)
     configure_trainable_parameters(model, scope)
     # Each odd-indexed decoder block also reads whole-song audio.
     repetitions = (
@@ -332,7 +348,8 @@ def estimate_resources(handler, payload):
 
 def _start(handler,runtime,kind,args,settings,paths,checkpoint_dir=None):
     task=runtime._create_task(kind,checkpoint_dir=checkpoint_dir)
-    task.result.update(model_family=FAMILY,family=FAMILY,schema=SCHEMA,effective_settings=settings)
+    family = settings.get("model_family", FAMILY)
+    task.result.update(model_family=family,family=family,schema=COMPOSER_V2_SCHEMAS[family],effective_settings=settings)
     if kind in ('composer_v2_curve','composer_v2_media'):
         task.result.update(audio=settings['audio'],audio_preview_url=f'/api/intensity/audio?id={task.task_id}')
     if kind.endswith("_train"): task.result["epoch_target"]=settings["epochs"]
@@ -378,15 +395,15 @@ def _start(handler,runtime,kind,args,settings,paths,checkpoint_dir=None):
         if audit_lock is not None:
             finish_audit()
         raise
-    result = dict(task_id=task.task_id,model_family=FAMILY)
+    result = dict(task_id=task.task_id,model_family=family)
     if kind == 'composer_v2_auto_quality_audit':
         result.update(manifest=settings['manifest'], auto_scope='preview' if settings['limit_charts'] else 'formal')
     return handler._json_response(result)
 
 def start_chartgate_setup(handler,payload,*,runtime):
-    _family(payload)
+    family = _family(payload)
     cache = _path(payload.get('cache_dir') or 'cache/chart_composer_v2','音频缓存目录')
-    settings = {'cache_dir':str(cache)}
+    settings = {'model_family':family,'cache_dir':str(cache)}
     args = ['-m','maichart.composer_v2.chartgate','--cache-dir',str(cache)]
     if payload.get('chartgate_dir'):
         directory = _path(payload['chartgate_dir'],'Chart;Gate 目录',exists=True,directory=True)
@@ -395,18 +412,52 @@ def start_chartgate_setup(handler,payload,*,runtime):
     return _start(handler,runtime,'composer_v2_chartgate_setup',args,settings,[])
 
 
+def _levare_training_options(payload, family, mode):
+    if family != LEVARE_V1_FAMILY:
+        return payload
+    if payload.get("intent_policy", "auto") not in ("auto", "off"):
+        raise ValueError("Levare v1 已集成全曲构思学习")
+    if payload.get("finetune_scope") == "intent_only":
+        raise ValueError("Levare v1 的微调范围请选择「全部参数」或「音乐读取连接」")
+    payload = {**payload, "intent_policy": "off"}
+    if mode == "fresh":
+        for key, value in {
+            "future_configuration_policy": "audio_writing_v4",
+            "spatial_policy": "disk_geometry_v1",
+            "hand_plan_policy": "contact_memory_v2",
+            "music_context": "song_paired_v2",
+            "rhythm_structure": "aligned_rhythm_v2",
+            "onset_readout": "phase_audio_v1",
+        }.items():
+            if payload.get(key, "auto") == "auto":
+                payload[key] = value
+    return payload
+
+
 def start_train(handler,payload,*,runtime):
-    from maichart.composer_v2.training_output import WEIGHTS, check_destination, check_resume_work
-    _family(payload)
+    from maichart.composer_v2.training_output import check_destination, check_resume_work, weight_names
+    family = _family(payload)
     if payload.get("auto_preprocess"): raise ValueError("Composer v2 请先准备训练 manifest")
     _requested_auto_quality_scope(payload)
-    directory=_path(payload.get("checkpoint_dir") or "checkpoints/chart_composer_v2","checkpoint_dir")
+    directory=_path(payload.get("checkpoint_dir") or f"checkpoints/{family}","checkpoint_dir")
     mode=_choice(payload,"mode",payload.get("training_mode","fresh"),{"fresh","resume","finetune"})
+    payload = _levare_training_options(payload, family, mode)
+    preferences = payload.get("levare_preferences")
+    if preferences is not None and not isinstance(preferences, str):
+        raise ValueError("真人候选对照文件路径必须是文本")
+    if preferences and preferences.strip():
+        if family != LEVARE_V1_FAMILY:
+            raise ValueError("真人候选对照训练需要 Levare v1")
+        preferences = _path(preferences.strip(), "真人候选对照文件", exists=True)
+        if not preferences.is_file() or preferences.suffix.lower() not in {".json", ".jsonl"}:
+            raise ValueError("请选择 JSON 或 JSONL 真人候选对照文件")
+    else:
+        preferences = None
     parent=None
     scoped_resume=None
     if mode!="fresh":
         parent=_path(payload.get("resume") or payload.get("init_checkpoint") or payload.get("training_checkpoint") or payload.get("checkpoint"),"checkpoint",exists=True)
-        checked=inspection(parent)
+        checked=_inspect_for_family(parent, family)
         if not checked.get("valid") or not checked.get("can_resume" if mode=="resume" else "can_init",False):
             raise ValueError("Composer v2 checkpoint 不支持当前训练方式："+str(checked.get("error") or checked.get("errors")))
         if mode=="resume":
@@ -420,7 +471,7 @@ def start_train(handler,payload,*,runtime):
         for key in ("audio_layers","song_layers","d_model","layers","nhead","dim_feedforward","dropout","window_beats","history_beats","future_beats","ticks_per_beat","max_tokens","audio_backend","mert_model"):
             if key in fixed and not (key=="audio_layers" and mode=="finetune" and payload.get(key) is not None):payload[key]=fixed[key]
         payload['refresh_events']=fixed.get('refresh_events',16)
-    check_destination(directory, mode, parent)
+    check_destination(directory, mode, parent, family=family)
     sequence_policy = 'continuous_events_v1' if mode == 'fresh' else fixed.get('sequence_policy', 'window_v1')
     hand = hand_plan.resolve(payload.get('hand_plan_policy','auto'), saved=fixed if parent else None,
                              resume=mode=='resume')
@@ -485,14 +536,19 @@ def start_train(handler,payload,*,runtime):
         frozen_payload,selection=scoped_resume
         payload.update({key:frozen_payload[key] for key in ('manifest','auto_quality_manifests','cache_dir')})
     else:
-        payload,selection=runtime._prepare_training_sources({**payload,"model_family":FAMILY})
+        payload,selection=runtime._prepare_training_sources({**payload,"model_family":family})
     manifest=_path(payload.get("manifest"),"manifest",exists=True)
     cache=_path(payload.get("cache_dir") or "cache/chart_composer_v2","cache_dir")
     args=["-m","maichart.composer_v2.train","--manifest",str(manifest),"--checkpoint-dir",str(directory),"--cache-dir",str(cache)]
+    if family == LEVARE_V1_FAMILY:
+        _arg(args, "--family", family)
     _arg(args, '--musical-context', musical_context)
     _arg(args, '--musical-context-probability', musical_probability)
-    settings = dict(musical_context=musical_context, musical_context_policy=musical_policy,
+    settings = dict(model_family=family, musical_context=musical_context, musical_context_policy=musical_policy,
                     musical_context_probability=musical_probability)
+    if preferences:
+        _arg(args, "--levare-preferences", preferences)
+        settings["levare_preferences"] = str(preferences)
     if hand != 'off':
         _arg(args, '--hand-plan-policy', hand)
     elif payload.get('hand_plan_policy') == 'off':
@@ -724,7 +780,7 @@ def start_train(handler,payload,*,runtime):
         raise ValueError("未知 Composer v2 condition_policy")
     _arg(args, "--condition-policy", condition_policy)
     settings["condition_policy"] = condition_policy
-    return _start(handler,runtime,"composer_v2_train",args,settings,[directory/name for name in WEIGHTS],directory)
+    return _start(handler,runtime,"composer_v2_train",args,settings,[directory/name for name in weight_names(family)],directory)
 
 def start_generate(handler,payload,*,runtime):
     args,settings,paths = prepare_generation(payload,runtime=runtime)
@@ -732,16 +788,17 @@ def start_generate(handler,payload,*,runtime):
 
 
 def prepare_generation(payload, *, runtime, inspections=None, preview=False):
-    _family(payload)
+    family = _family(payload)
     checkpoint=_path(payload.get("checkpoint"),"checkpoint",exists=True)
     if not checkpoint.is_file():
         raise ValueError("checkpoint 必须是文件")
     if inspections is None:
-        checked = inspection(checkpoint)
+        checked = _inspect_for_family(checkpoint, family)
     else:
-        checked = inspections.get(checkpoint)
+        key = (checkpoint, family)
+        checked = inspections.get(key)
         if checked is None:
-            checked = inspections[checkpoint] = inspection(checkpoint)
+            checked = inspections[key] = _inspect_for_family(checkpoint, family)
     if not checked.get("valid"): raise ValueError("Composer v2 checkpoint 不可用："+str(checked.get("error") or checked.get("errors")))
     condition = payload.get("condition")
     if condition is None: condition = {}
@@ -764,14 +821,20 @@ def prepare_generation(payload, *, runtime, inspections=None, preview=False):
     audio=_path(payload.get("audio"),"audio",exists=True)
     if not audio.is_file():
         raise ValueError("音频路径必须是文件")
-    output=_path(payload.get("output") or "outputs/composer_v2/maidata.txt","output")
+    output=_path(payload.get("output") or f"outputs/{'levare_v1' if family == LEVARE_V1_FAMILY else 'composer_v2'}/maidata.txt","output")
     cache=_path(payload.get("cache_dir") or "cache/chart_composer_v2","cache_dir")
-    settings=dict(checkpoint=str(checkpoint),audio=str(audio),output=str(output),cache_dir=str(cache))
-    args=["-m","maichart.composer_v2.generate"]
+    settings=dict(model_family=family,checkpoint=str(checkpoint),audio=str(audio),output=str(output),cache_dir=str(cache))
+    args=["-m","maichart.composer_v2.generate","--family",family]
     intent_mode = _choice(payload, 'intent_mode', 'auto', ('auto', 'off'))
     settings['intent_mode'] = intent_mode
     if intent_mode != 'auto':
         _arg(args, '--intent-mode', intent_mode)
+    intent_strength = _float(payload, 'intent_strength', 1.)
+    if isinstance(payload.get('intent_strength'), bool) or not 0. <= intent_strength <= 1.:
+        raise ValueError('构思强度须在 0 到 1 之间')
+    settings['intent_strength'] = intent_strength
+    if intent_strength != 1.:
+        _arg(args, '--intent-strength', intent_strength)
     if condition: _arg(args, "--condition", json.dumps(condition, ensure_ascii=False))
     settings.update(condition=condition, condition_policy=policy, radar_style_guidance=guidance)
     if guidance:args.append('--radar-style-guidance')
@@ -803,14 +866,18 @@ def prepare_generation(payload, *, runtime, inspections=None, preview=False):
         _choice(payload,'phrase_rank_policy','auto',('auto',*RANK_POLICIES)),
         sequence_policy=checked.get('sequence_policy'),
         future_configuration_policy=(checked.get('model_config') or {}).get('future_configuration_policy','off'))
-    phrase_beats=_float(payload,'phrase_beats',GENERATION_DEFAULTS['phrase_beats'],minimum=1.)
-    phrase_commit_beats=_float(payload,'phrase_commit_beats',GENERATION_DEFAULTS['phrase_commit_beats'],minimum=0.)
-    if isinstance(payload.get('phrase_beats'),bool) or isinstance(payload.get('phrase_commit_beats'),bool):
-        raise ValueError('提前试写长度和每次保留长度必须是数字')
-    if phrase_beats>16 or not 0<phrase_commit_beats<=phrase_beats:
-        raise ValueError('提前试写长度须为1–16拍；每次保留长度须大于0，且不能超过提前试写长度')
-    settings.update(phrase_search=phrase_search,phrase_rank_policy=phrase_rank_policy,phrase_beats=phrase_beats,phrase_commit_beats=phrase_commit_beats)
-    for key in ('phrase_search','phrase_rank_policy','phrase_beats','phrase_commit_beats'):_arg(args,'--'+key.replace('_','-'),settings[key])
+    settings.update(phrase_search=phrase_search, phrase_rank_policy=phrase_rank_policy)
+    _arg(args, "--phrase-search", phrase_search)
+    _arg(args, "--phrase-rank-policy", phrase_rank_policy)
+    if family != LEVARE_V1_FAMILY:
+        phrase_beats=_float(payload,'phrase_beats',GENERATION_DEFAULTS['phrase_beats'],minimum=1.)
+        phrase_commit_beats=_float(payload,'phrase_commit_beats',GENERATION_DEFAULTS['phrase_commit_beats'],minimum=0.)
+        if isinstance(payload.get('phrase_beats'),bool) or isinstance(payload.get('phrase_commit_beats'),bool):
+            raise ValueError('提前试写长度和每次保留长度必须是数字')
+        if phrase_beats>16 or not 0<phrase_commit_beats<=phrase_beats:
+            raise ValueError('提前试写长度须为1–16拍；每次保留长度须大于0，且不能超过提前试写长度')
+        settings.update(phrase_beats=phrase_beats,phrase_commit_beats=phrase_commit_beats)
+        for key in ('phrase_beats','phrase_commit_beats'):_arg(args,'--'+key.replace('_','-'),settings[key])
     settings['exhaustion_policy']=_choice(payload,'exhaustion_policy','auto',{'auto','report','stop','downgrade_or_skip'})
     if checked.get('sequence_policy')=='window_v1' and settings['exhaustion_policy'] in {'report','downgrade_or_skip'}:
         raise ValueError('旧窗口模型仅支持 auto 或 stop 耗尽策略')
@@ -838,12 +905,23 @@ def prepare_generation(payload, *, runtime, inspections=None, preview=False):
         raise ValueError('前向禁止撞尾阈值必须为0–250 ms')
     from maichart.composer_v2.self_refine import SELF_REFINE_POLICIES
     self_refine=_choice(payload,'self_refine',GENERATION_DEFAULTS['self_refine'],set(SELF_REFINE_POLICIES))
+    if family == LEVARE_V1_FAMILY:
+        if self_refine != 'off':
+            raise ValueError('Levare v1 使用「生成后检查并改稿」处理完整草稿')
+        review = payload.get('levare_review', True)
+        if not isinstance(review, bool):
+            raise ValueError('生成后检查并改稿必须是布尔值')
+        settings['levare_review'] = review
+        if not review:
+            args.append('--no-levare-review')
+    elif 'levare_review' in payload:
+        raise ValueError('生成后检查并改稿仅适用于 Levare v1')
     if checked.get('sequence_policy')=='window_v1' and self_refine!='off':
         raise ValueError('自我精修仅支持连续事件模型')
     settings.update(intercept_tap_on_slide=intercept,tap_on_slide_threshold_ms=threshold,
         intercept_slide_head_tap=intercept_sht,touch_reachability_policy=touch_policy,
         touch_cohold_radius=touch_radius,forward_feasibility=forward_policy,
-        forward_tap_on_slide_ms=forward_tos_ms,self_refine=self_refine)
+        forward_tap_on_slide_ms=forward_tos_ms)
     args.append('--intercept-tap-on-slide' if intercept else '--no-intercept-tap-on-slide')
     args.append('--intercept-slide-head-tap' if intercept_sht else '--no-intercept-slide-head-tap')
     _arg(args,'--tap-on-slide-threshold-ms',threshold)
@@ -851,7 +929,9 @@ def prepare_generation(payload, *, runtime, inspections=None, preview=False):
     _arg(args,'--touch-cohold-radius',touch_radius)
     _arg(args,'--forward-feasibility',forward_policy)
     _arg(args,'--forward-tap-on-slide-ms',forward_tos_ms)
-    _arg(args,'--self-refine',self_refine)
+    if family != LEVARE_V1_FAMILY:
+        settings['self_refine'] = self_refine
+        _arg(args,'--self-refine',self_refine)
     continuous = checked.get('sequence_policy') == 'continuous_events_v1'
     recovery_default = GENERATION_DEFAULTS['configuration_recovery'] if continuous else False
     configuration_recovery = payload.get('configuration_recovery', recovery_default)
@@ -1020,16 +1100,18 @@ def _tempo_map_argument(value, cache_dir):
 
 def start_curve(handler,payload,*,runtime):
     """Run prediction in a cancellable subprocess rather than the HTTP thread."""
-    _family(payload)
+    family = _family(payload)
     checkpoint=_path(payload.get('checkpoint'),'checkpoint',exists=True)
-    checked=inspection(checkpoint)
-    if not checked.get('valid') or (checked.get('model_config') or {}).get('intensity_policy','off')!='rate_curve_v1':
+    checked=_inspect_for_family(checkpoint, family)
+    if not checked.get('valid'):
+        raise ValueError(checked.get('error') or '强度曲线检查点不可用')
+    if (checked.get('model_config') or {}).get('intensity_policy','off')!='rate_curve_v1':
         raise ValueError('此检查点尚未训练新版强度曲线；请从头训练或在新目录微调开启')
     audio=_path(payload.get('audio'),'audio',exists=True)
     import uuid
     output=runtime.INTENSITY_ROOT/(uuid.uuid4().hex+'.composer_v2_curve.json')
-    args=['-m','maichart.composer_v2.intensity','--checkpoint',str(checkpoint),'--audio',str(audio),'--output',str(output)]
-    settings={'checkpoint':str(checkpoint),'audio':str(audio),'output':str(output)}
+    args=['-m','maichart.composer_v2.intensity','--family',family,'--checkpoint',str(checkpoint),'--audio',str(audio),'--output',str(output)]
+    settings={'model_family':family,'checkpoint':str(checkpoint),'audio':str(audio),'output':str(output)}
     settings.update(cache_dir=str(_path(payload.get('cache_dir') or 'cache/chart_composer_v2','cache_dir')),
         device=_choice(payload,'device','auto',{'auto','cuda','cpu'}),
         tempo_detection=_choice(payload,'tempo_detection',DEFAULT_TEMPO_DETECTION,TEMPO_DETECTION_CHOICES),
@@ -1054,13 +1136,13 @@ def start_curve(handler,payload,*,runtime):
 
 
 def start_media(handler,payload,*,runtime):
-    _family(payload)
+    family = _family(payload)
     audio=_path(payload.get('audio'),'audio',exists=True)
     cache=_path(payload.get('cache_dir') or 'cache/chart_composer_v2','cache_dir')
     import uuid
     output=runtime.INTENSITY_ROOT/(uuid.uuid4().hex+'.editor_media.json')
     args=['-m','maichart.webui.audio_overview','--audio',str(audio),'--cache-dir',str(cache),'--output',str(output)]
-    return _start(handler,runtime,'composer_v2_media',args,dict(audio=str(audio),cache_dir=str(cache)),[output])
+    return _start(handler,runtime,'composer_v2_media',args,dict(model_family=family,audio=str(audio),cache_dir=str(cache)),[output])
 
 
 def _evaluation_integer(payload, key, default, minimum=0):
@@ -1072,7 +1154,7 @@ def _evaluation_integer(payload, key, default, minimum=0):
 
 def start_evaluate(handler, payload, *, runtime):
     """Launch bounded CPU-only diagnostics without touching any running task."""
-    _family(payload)
+    family = _family(payload)
     if payload.get('evaluation_mode')=='stability':
         import uuid
         manifest=_path(payload.get('batch_manifest'),'批量生成清单',exists=True)
@@ -1080,12 +1162,14 @@ def start_evaluate(handler, payload, *, runtime):
             raise ValueError('请选择批量生成清单 JSON 文件')
         output=runtime.INTENSITY_ROOT / uuid.uuid4().hex / 'stability.json'
         args=['-m','maichart.composer_v2.evaluate','stability','--batch',str(manifest),'--output',str(output)]
-        return _start(handler,runtime,'composer_v2_evaluate',args,dict(batch_manifest=str(manifest),output=str(output)),[output])
+        return _start(handler,runtime,'composer_v2_evaluate',args,dict(model_family=family,batch_manifest=str(manifest),output=str(output)),[output])
     checkpoint = _path(payload.get('checkpoint'), 'checkpoint', exists=True)
     if not checkpoint.is_file(): raise ValueError('checkpoint 必须是文件')
-    checked = inspection(checkpoint)
-    if not checked.get('valid') or (checked.get('model_config') or {}).get('sequence_policy') != 'continuous_events_v1':
-        raise ValueError('离线评估只支持有效的 Composer v2 continuous_events_v1 检查点')
+    checked = _inspect_for_family(checkpoint, family)
+    if not checked.get('valid'):
+        raise ValueError(checked.get('error') or '离线评估检查点不可用')
+    if (checked.get('model_config') or {}).get('sequence_policy') != 'continuous_events_v1':
+        raise ValueError('离线评估需要连续事件检查点')
     manifest_value = payload.get('manifest')
     manifest = (_path(manifest_value, 'manifest', exists=True) if manifest_value
                 else checkpoint.parent / 'data_split' / 'dev_manifest.json')
@@ -1093,7 +1177,7 @@ def start_evaluate(handler, payload, *, runtime):
         raise ValueError(f'未找到验证清单，请指定 manifest；默认仅查找 {manifest}，不会使用训练清单代替')
     overlap = payload.get('check_training_overlap', EVALUATION_DEFAULTS['check_training_overlap'])
     if type(overlap) is not bool: raise ValueError('check_training_overlap 必须是布尔值')
-    settings = dict(checkpoint=str(checkpoint), manifest=str(manifest.resolve()),
+    settings = dict(model_family=family, checkpoint=str(checkpoint), manifest=str(manifest.resolve()),
         cache_dir=str(_path(payload.get('cache_dir') or 'cache/chart_composer_v2', 'cache_dir')),
         device='cpu', check_training_overlap=overlap,
         window_sampling=_choice(payload, 'window_sampling', EVALUATION_DEFAULTS['window_sampling'], {'spread', 'prefix'}))
@@ -1108,7 +1192,7 @@ def start_evaluate(handler, payload, *, runtime):
     import uuid
     output = runtime.INTENSITY_ROOT / uuid.uuid4().hex / 'quality_eval.json'
     settings['output'] = str(output)
-    args = ['-m', 'maichart.composer_v2.evaluate', 'teacher-forced']
+    args = ['-m', 'maichart.composer_v2.evaluate', 'teacher-forced', '--family', family]
     if writing_probe: args.append('--writing-probe')
     for key in ('checkpoint', 'manifest', 'cache_dir', 'limit_charts', 'max_batches',
                 'timing_rollouts', 'cpu_threads', 'window_sampling', 'output'):
@@ -1201,7 +1285,7 @@ def auto_quality_status(handler, payload, *, runtime):
 
 def start_auto_quality_audit(handler, payload, *, runtime):
     """Inspect the selected corpus in a background CPU process."""
-    _family(payload)
+    family = _family(payload)
     limit = _integer(payload, 'limit_charts', 0, minimum=0)
     scoped_message = '这份训练快照只采用了指定来源的体检。请在素材列表选原始来源，再运行正式体检。'
     requested_sources = payload.get("manifests") or ([payload["manifest"]] if payload.get("manifest") else [])
@@ -1216,7 +1300,7 @@ def start_auto_quality_audit(handler, payload, *, runtime):
                 raise ValueError("请在素材列表勾选原始来源后体检，这份训练快照为只读")
             if requested_data.get("candidate_pool") and not payload.get("manifests"):
                 payload = {**payload, "manifests": [str(requested)]}
-    payload, _ = runtime._prepare_training_sources({**payload, 'model_family': FAMILY})
+    payload, _ = runtime._prepare_training_sources({**payload, 'model_family': family})
     manifest = _path(payload.get('manifest'), 'manifest', exists=True)
     if not limit and 'auto_quality_manifests' in json.loads(manifest.read_text(encoding='utf-8-sig')):
         raise ValueError(scoped_message)
@@ -1287,4 +1371,5 @@ def start_auto_quality_audit(handler, payload, *, runtime):
                     min_difficulty_index=min_difficulty_index,
                     workers=workers,
                     device='cpu')
+    settings['model_family'] = family
     return _start(handler, runtime, 'composer_v2_auto_quality_audit', args, settings, [report, annotations])

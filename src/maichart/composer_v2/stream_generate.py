@@ -1,6 +1,6 @@
 """Continuous complete-event commit, bounded context, no timed output blocks."""
 from fractions import Fraction
-from collections import ChainMap
+from collections import ChainMap, OrderedDict
 from copy import copy, deepcopy
 from pathlib import Path
 import hashlib
@@ -117,7 +117,7 @@ def _duration_head_pulse(codec, atom):
 
 class EventSampler(WindowSampler):
     def __init__(self,model,dataset,song,points,device,rng,args,*,action_generator=None,history_exclude=(),
-                 intent_options=None):
+                 intent_options=None, review_context=None):
         self.progress=getattr(args,'_generation_progress',None)
         self.model=model;self.codec=model.codec;self.dataset=dataset;self.song=song
         self.device=device;self.generator=rng;self.temperature=args.temperature;self.top_p=args.top_p
@@ -128,11 +128,18 @@ class EventSampler(WindowSampler):
         item=dataset.build_stream(song,points,self.cursor,**context)
         self.reference=dict(cursor=str(self.cursor),shift=item.get('reference_shift'),score=item.get('reference_score'),
             checked_start=item.get('reference_checked_start'),checked_end=item.get('reference_checked_end'))
+        if getattr(dataset, 'levare_stream', False):
+            start = item.get('reference_start')
+            self.reference['start_beat'] = None if start is None else str(start)
         self.reference_refresh_beat=math.floor(self.cursor)+dataset.window_beats
+        if getattr(dataset, 'levare_stream', False):
+            self.reference_refresh_beat, _ = dataset.trial_bounds(song, self.cursor, song.end_beat)
         self.prefix=item['input_ids'].tolist();self.anchors=list(item['anchors'])
         self.anchor_ids={a:i for i,a in enumerate(self.anchors)}
         self.local_anchor_ids = {a: i for i, a in enumerate(item['local_anchors'])}
         self.batch={k:v.to(device) if isinstance(v,torch.Tensor) else v for k,v in collate_stream([item]).items()}
+        if review_context is not None:
+            self.batch['levare_review'] = review_context
         from .onset_readout import effective_strength
         self.batch['onset_strength'] = effective_strength(getattr(args,'onset_strength',None),
             getattr(model.config,'onset_readout_policy','off'))
@@ -178,9 +185,10 @@ class EventSampler(WindowSampler):
         self._step_music=None
         self._clock_states=[];self._clocks=[]
         self._tiles=[];self._local_tiles=[];self._token_buffers=None
-        if hasattr(self.model,'hand_memory'):
+        if hasattr(self.model,'hand_memory') or getattr(self.dataset, 'levare_stream', False):
             from .hand_timeline import Timeline
-            self._hand_timeline=Timeline(self.codec,self.song.clock)
+            cursor = self.cursor if getattr(self.dataset, 'levare_stream', False) else None
+            self._hand_timeline=Timeline(self.codec,self.song.clock,target_cursor=cursor)
             self._hand_buffer=None
 
     def _without_reference(self,ref_end):
@@ -572,14 +580,14 @@ class EventSampler(WindowSampler):
         split = time.index(self.codec.phase_id)
         return Fraction(int(''.join(self.codec.digits[i] for i in time[1:split]))) + self.codec.phases[time[-1]]
 
-    def _sample_time(self, target, after, end, bounds, fg):
+    def _sample_time(self, target, after, end, bounds, fg, *, review_stop=False):
         lower, upper = bounds if bounds else (after, end)
         time = []
         while not time or time[-1] not in self.codec.phases:
             choices = self.codec.time_choices(time, lower, upper)
             self._audit_grammar = self.codec.time_choices(time, after, end) if bounds and self._probability else choices
             allowed = fg.filter_time_choices(choices,time,lower,upper) if fg is not None else choices
-            if not time and (bounds or not getattr(self,'retry_allow_eos',True)) and self.codec.at_id in choices:
+            if not time and not review_stop and (bounds or not getattr(self,'retry_allow_eos',True)) and self.codec.at_id in choices:
                 allowed = tuple(t for t in allowed if t != self.codec.eos_id)
             self._free_choices = allowed
             token = self.next(target+time, allowed)
@@ -588,7 +596,7 @@ class EventSampler(WindowSampler):
                 break
         return time
 
-    def propose(self,target,after,end,fixed=None):
+    def propose(self,target,after,end,fixed=None,*,review_bounds=None,review_stop=False):
         self._capture_hand = hasattr(getattr(self, 'model', None), 'hand_plan')
         self._current_hand_plan = None
         if getattr(self,'record_probabilities',False):
@@ -599,7 +607,7 @@ class EventSampler(WindowSampler):
         self._audit_grammar=None
         self.proposal_scope=dict(after=str(after),audio_end_beat=str(end),target_prefix_length=len(target),
             fixed_beat=str(fixed.beat) if fixed is not None else None)
-        scope=(tuple(target),after,end)
+        scope=(tuple(target),after,end) if review_bounds is None else (tuple(target),after,end,review_bounds,review_stop)
         self._retry_offset=0;self._retry_base=list(target)
         self._retry_cache_dirty=False;self._retry_condition=True
         if fixed is not None:
@@ -617,8 +625,8 @@ class EventSampler(WindowSampler):
             guidance=getattr(self,'condition_guidance',None)
             if guidance is not None:
                 self._peak_context=guidance.timing(after,end)
-            bounds = getattr(self,'_gap_bounds',None)
-            time = self._sample_time(target, after, end, bounds, fg)
+            bounds = review_bounds if review_bounds is not None else getattr(self,'_gap_bounds',None)
+            time = self._sample_time(target, after, end, bounds, fg, review_stop=review_stop)
             recovery = getattr(self, 'gap_recovery', None)
             if recovery is not None and bounds is None:
                 proposed = None if time == [self.codec.eos_id] else self._time_beat(time)
@@ -764,11 +772,12 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
     from .data import ComposerV2Song,_beats_at_seconds
     from maichart.tempo_clock import TempoClock
     config=model.config;clock=TempoClock(tempo,first)
+    levare = getattr(config, 'family', None) == 'levare_v1'
     raw_difficulty=getattr(args,'difficulty',None)
     chart_meta=resolve_chart_metadata(audio_path,level=args.level,
         title=getattr(args,'title',None),artist=getattr(args,'artist',None),
         designer=getattr(args,'designer',None),difficulty=5 if raw_difficulty is None else raw_difficulty,
-        default_designer='Composer v2 continuous')
+        default_designer='ChroMAI Levare' if levare else 'Composer v2 continuous')
     from .generation_progress import get_progress
     progress=get_progress(args)
     progress.update(force=True,stage='encoding_audio',audio_duration_sec=float(audio.duration_sec))
@@ -792,7 +801,15 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
         if any(key in overrides for key in KEYS):
             song._condition_guidance=ConditionGuidance(overrides,song,model.codec,device)
     song.summary=dict(audio.summary(160));song.summary['beats']=_beats_at_seconds(clock,song.summary['times_sec'])
-    dataset=StreamDataset.__new__(StreamDataset)
+    dataset_type = StreamDataset
+    if levare:
+        from maichart.levare.data import LevareDataset
+        from .stream_data import _song_cache_key
+        dataset_type = LevareDataset
+        song.stream_cache_key = _song_cache_key(song)
+    dataset=dataset_type.__new__(dataset_type)
+    if levare:
+        dataset.cache_dir = getattr(args, 'cache_dir', None)
     dataset.codec=model.codec;dataset.max_tokens=config.max_tokens;dataset.history_beats=config.history_beats
     dataset.window_beats=config.window_beats;dataset.future_beats=config.future_beats
     dataset.local_audio_block_beats=getattr(config,'local_audio_block_beats',1)
@@ -806,6 +823,7 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
     dataset.intensity_policy=getattr(config,'intensity_policy','off')
     dataset.music_context_policy=getattr(config,'music_context_policy','off')
     dataset.future_configuration_policy=getattr(config,'future_configuration_policy','off')
+    dataset.spatial_policy=getattr(config,'spatial_policy','off')
     if getattr(args,'intensity_curve',None):
         from .intensity import profile_rates
         profile=json.loads(Path(args.intensity_curve).read_text(encoding='utf-8'))
@@ -824,6 +842,7 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
     duration_repairs=[];release_trials=set();bypassed_events=[];downgraded_or_skipped=[]
     after_floor=Fraction(-1)
     retry_stats={};native_memo={};pending_phrase=[];phrase_trials=[];phrase_count=0
+    levare_motion_cache = OrderedDict() if levare else None
     event_rank_count=0;event_candidates_scored=0;event_rankings=[]
     phrase_compute=dict(proposal_calls=0,native_window_checks=0,rank_calls=0,
         proposal_sec=0.,native_window_sec=0.,rank_sec=0.,speculative_events=0,
@@ -840,12 +859,18 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
     sampler_options={}
     from .intent_policy import POLICY as INTENT_POLICY
     intent_mode = getattr(args, 'intent_mode', 'auto')
+    intent_strength = getattr(args, 'intent_strength', 1.)
+    intent_seed = rng.initial_seed() ^ 0xA0761D6478BD642F
     checkpoint_intent = getattr(config, 'intent_policy', 'off')
-    if intent_mode == 'auto' and checkpoint_intent == INTENT_POLICY:
+    if levare:
+        sampler_options['intent_options'] = dict(intent_mode=intent_mode, intent_seed=intent_seed,
+            intent_strength=intent_strength,
+            intent_song_keys=[audio.identity.get('audio_sha256') or ''])
+    elif intent_mode == 'auto' and checkpoint_intent == INTENT_POLICY:
         # This mapping caches the first plan across all samplers in this run.
         # Intent sampling derives its own stream without advancing timing or action RNG.
         sampler_options['intent_options'] = dict(
-            intent_mode='soft', intent_seed=rng.initial_seed() ^ 0xA0761D6478BD642F,
+            intent_mode='soft', intent_seed=intent_seed, intent_strength=intent_strength,
             intent_song_keys=[audio.identity.get('audio_sha256') or ''],
             intent_track_execution=True)
     if sampling_policy['rng_policy']=='separate_timing_action_v1':
@@ -877,6 +902,7 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
 
     hand_records = {} if hasattr(model, 'hand_plan') else None
     committed_hands = {} if hasattr(model,'hand_memory') else None
+    levare_plan = None
     def record_hand(point, encoded):
         values = getattr(encoded, 'hand_probabilities', None)
         if values is not None:
@@ -886,7 +912,11 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
         progress.position(clock,points[-1].beat if points else Fraction(0),audio.duration_sec,events=len(points))
         if sampler is None:
             sampler=make_sampler(points);target=[];committed_in_context=0;refreshes+=1
+            if levare and levare_plan is None:
+                levare_plan = getattr(sampler, 'cache', {}).get('levare_plan')
             if dataset.structure_policy!='off' or dataset.reference_selection=='aligned':references.append(sampler.reference)
+            elif levare and hasattr(sampler, 'reference'):
+                references.append(sampler.reference)
         after=max(points[-1].beat if points else Fraction(-1),after_floor)
         selected=None;failed_beat=after;need_refresh=False;conflict_sources=set();rejected=[];history_edited=False
         duration_failures=[];accepted_omissions=frozenset()
@@ -1011,6 +1041,11 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
                                 rows=[(point,encoded)],probabilities=[candidate_probabilities[candidate_index]],
                                 complete_span=False)
                         event_candidates_scored+=1
+                        if levare:
+                            from maichart.levare.review import rank_motion
+                            penalty = rank_motion(points, [point], tempo, song, start, point.beat, levare_motion_cache)
+                            components = {**components, 'levare_hand_path_penalty': penalty}
+                            score -= penalty
                         event_rank_rows.append(dict(beat=str(point.beat),note_text=point.note_text,
                             score=float(score),components=components))
                     feasible.append((score,point,encoded,trial))
@@ -1160,10 +1195,92 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
         return value
     if getattr(args,'self_refine','off')!='off':
         progress.update(force=True,stage='refining')
-    points,guard,self_refine_report=refine_worst_spans(points,guard,args=args,song=song,tempo=tempo,
-        first=first,end=end,make_sampler=_refine_sampler,new_guard_fn=_new_guard,
-        check_window=_check_window,guard_options=tail_settings,bypassed_events=bypassed_events,
-        **({'record_hand':record_hand} if hand_records is not None else {}))
+    if levare:
+        self_refine_report = dict(policy='levare_draft_review_v1', status='see_levare_review')
+    else:
+        points,guard,self_refine_report=refine_worst_spans(points,guard,args=args,song=song,tempo=tempo,
+            first=first,end=end,make_sampler=_refine_sampler,new_guard_fn=_new_guard,
+            check_window=_check_window,guard_options=tail_settings,bypassed_events=bypassed_events,
+            **({'record_hand':record_hand} if hand_records is not None else {}))
+    levare_review_report = None
+    if levare:
+        levare_review_report = {'policy': 'levare_draft_review_v1', 'status': 'disabled'}
+        if getattr(args, 'levare_review', True):
+            from maichart.levare.review import review
+            progress.update(force=True,stage='refining')
+            review_rng = torch.Generator(device=device).manual_seed(rng.initial_seed() ^ 0xB4F32CCDA693CD99)
+
+            def review_guard():
+                return _new_guard(tempo, first, audio.duration_sec, guard_options=tail_settings)
+
+            def inspect(draft):
+                progress.pulse()
+                return model.review_draft(draft, song)
+
+            def infill(draft, scopes, retained_context, *, free):
+                candidate = []
+                checked_guard = review_guard()
+                cursor = 0
+                context = None
+                if retained_context is not None:
+                    context = {key: retained_context[key] for key in ('context', 'beats', 'mask')
+                               if key in retained_context}
+                options = {key: value for key, value in sampler_options.items() if key != 'action_generator'}
+                for group, left, right in scopes:
+                    for point in draft[cursor:group[0]]:
+                        checked_guard.commit(point)
+                        candidate.append(point)
+                    editor = EventSampler(model, dataset, song, candidate, device, review_rng, args,
+                                          review_context=context, **options)
+                    editor.retry_stats = retry_stats
+                    target_ids = []
+                    after = candidate[-1].beat if candidate else Fraction(-1)
+                    count = len(group) + int(free)
+                    for step in range(count):
+                        fixed = None if free else draft[group[step]]
+                        bounds = (max(left, after), right) if free else None
+                        if bounds is not None and bounds[0] >= bounds[1]:
+                            break
+                        accepted = None
+                        complete = False
+                        for _ in range(3):
+                            try:
+                                editor._active_guard = checked_guard
+                                if free:
+                                    ids = editor.propose(target_ids, after, end, review_bounds=bounds, review_stop=True)
+                                else:
+                                    ids = editor.propose(target_ids, after, end, fixed=fixed)
+                            except (GridDurationRejected, GrammarDeadEnd, RetrySpaceExhausted):
+                                continue
+                            except RefreshContext:
+                                return None
+                            finally:
+                                editor._active_guard = None
+                            if ids == [editor.codec.eos_id]:
+                                complete = True
+                                break
+                            point, = editor.codec.decode_points(ids)
+                            trial, _ = _check_window(checked_guard, [point])
+                            if trial is not None:
+                                accepted = point, ids, trial
+                                break
+                            editor.reject(ids)
+                        if complete:
+                            break
+                        if accepted is None:
+                            return None
+                        point, ids, checked_guard = accepted
+                        candidate.append(point)
+                        target_ids.extend(ids)
+                        after = point.beat
+                    cursor = group[-1] + 1
+                candidate.extend(draft[cursor:])
+                if args.max_events and len(candidate) > args.max_events:
+                    return None
+                return candidate
+
+            points,guard,levare_review_report=review(points,guard,codec=model.codec,song=song,tempo=tempo,
+                end_beat=end,new_guard=review_guard,inspect=inspect,infill=infill,bypassed_events=bypassed_events)
     progress.update(force=True,stage='exporting',events=len(points))
     from .tail_guard import cleanup
     points,tail_report=cleanup(points,tempo,first,guard)
@@ -1172,7 +1289,7 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
         first=first,end_beat=export_end,title=chart_meta['title'],artist=chart_meta['artist'],
         designer=chart_meta['designer'],difficulty=chart_meta['difficulty'],
         level=chart_meta['level_label'],strict_notes=False,explicit_taps=True)
-    report=dict(family='chart_composer_v2',sequence_policy=config.sequence_policy,eos_policy='actual_chart_end_only',
+    report=dict(family='levare_v1' if levare else 'chart_composer_v2',sequence_policy=config.sequence_policy,eos_policy='actual_chart_end_only',
         checkpoint=str(args.checkpoint),audio=str(audio_path),output=str(output),seed=args.seed,
         level=args.level,level_label=chart_meta['level_label'],title=chart_meta['title'],
         artist=chart_meta['artist'],designer=chart_meta['designer'],difficulty=chart_meta['difficulty'],
@@ -1202,6 +1319,12 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
         rhythm_structure=_reference_report(dataset.structure_policy,references,
                                            requested=requested_selection,selection=dataset.reference_selection))
     report['cpu_runtime']=getattr(args,'cpu_runtime',None)
+    if levare:
+        report['levare_review'] = levare_review_report
+        report['rhythm_structure'] = dict(policy='levare_acoustic_reference_v1',
+            reference_selection=requested_selection, context_refreshes=len(references),
+            refreshes_with_reference=sum(row.get('start_beat') is not None for row in references),
+            recent=references[-64:])
     if hand_records is not None:
         from .hand_plan import trace
         post=_committed_readouts(points,committed_hands,_refine_sampler) if committed_hands is not None else None
@@ -1252,12 +1375,30 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
             report['hand_predictions'].update(source='model_before_and_after_layout',after_layout_basis='ordinal_weak_teacher_uncalibrated',
                 after_layout_scope='tap_hold_touch_heads_and_joint_edges',qualified_fields=list(getattr(model,'hand_qualified',())),
                 feedback_enabled=config.hand_plan_policy==FEEDBACK and not getattr(args,'no_hand_memory_feedback',False))
-    intent_plan = sampler_options.get('intent_options', {}).get('intent_plan')
-    report['phrase_intent'] = dict(requested=intent_mode, policy=checkpoint_intent,
-        status='off' if intent_plan is None else 'selected' if intent_plan.strength > 0 else 'abstained')
-    if intent_plan is not None:
-        report['phrase_intent'].update(intent_plan.diagnostics)
-        report['phrase_intent'].update(intent_plan.execution_diagnostics())
+    if levare:
+        operations = []
+        music_beats = []
+        if levare_plan is not None:
+            fields = ('seconds', 'beats', 'subject', 'operation', 'code', 'active', 'strength')
+            values = [levare_plan[key][0].detach().cpu().tolist() for key in fields]
+            operations = sorted((dict(zip(fields, row, strict=True)) for row in zip(*values, strict=True)),
+                                key=lambda event: (event['beats'], event['subject']))
+            music_beats = levare_plan['music_beats'][0].detach().cpu().tolist()
+        active = sum(event['active'] for event in operations)
+        enabled = intent_mode != 'off' and intent_strength > 0.
+        report['phrase_intent'] = dict(requested=intent_mode, policy='levare_sparse_intentions_v1',
+            status='off' if not enabled else 'selected' if active else 'abstained',
+            strength=intent_strength if enabled else 0., seed=intent_seed,
+            active_operations=active, operations=operations, music_beats=music_beats,
+            feedback_inputs=['held_pad', 'hold_count', 'pending_slide', 'active_slide'],
+            spatial_policy=dataset.spatial_policy)
+    else:
+        intent_plan = sampler_options.get('intent_options', {}).get('intent_plan')
+        report['phrase_intent'] = dict(requested=intent_mode, policy=checkpoint_intent,
+            status='off' if intent_plan is None else 'selected' if intent_plan.strength > 0 else 'abstained')
+        if intent_plan is not None:
+            report['phrase_intent'].update(intent_plan.diagnostics)
+            report['phrase_intent'].update(intent_plan.execution_diagnostics())
     report['reference_strength']=getattr(args,'reference_strength',1.)
     report['recent_configuration_strength']=getattr(args,'recent_configuration_strength',1.)
     guidance=getattr(song,'_condition_guidance',None)
@@ -1292,6 +1433,9 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
                  if rank_mode=='comfort_v2'
                  else 'native_trajectory_and_selected_attack_support_no_density_reward'),
         speculative_suffix_is_committed=False)
+    if levare:
+        report['phrase_search'].update(lookahead_beats=None, commit_beats=None,
+                                       boundary_policy='acoustic_landmarks')
     if phrase_mode!='event':report['candidate_policy']='continuous_phrase_'+phrase_mode
     report['intensity_curve']=dict(policy=dataset.intensity_policy,
         source='off' if dataset.intensity_policy=='off' else 'edited' if getattr(args,'intensity_curve',None) else 'model',
@@ -1331,5 +1475,5 @@ def _reference_report(policy,references,*,requested='auto',selection='model'):
 
 def _generation_settings(args,device):
     keys=('level','seed','temperature','top_p','action_temperature','action_top_p','onset_strength','reference_selection','reference_strength','recent_configuration_strength','intensity_curve','intensity_strength','intercept_tap_on_slide','tap_on_slide_threshold_ms','intercept_slide_head_tap','touch_reachability_policy','touch_cohold_radius','forward_feasibility','forward_tap_on_slide_ms','self_refine','candidates','phrase_search','phrase_rank_policy','phrase_beats','phrase_commit_beats','cpu_threads','device','cache_dir',
-        'window_retries','rollback_windows','exhaustion_policy','max_events','condition','radar_style_guidance','eos_suppression','recover_music_gaps','bpm','first','tempo_map','meter_map','tempo_detection','tempo_octave_policy','downbeat_alignment','record_candidate_probabilities','configuration_recovery','audio_device','inference_backend','intent_mode')
+        'window_retries','rollback_windows','exhaustion_policy','max_events','condition','radar_style_guidance','eos_suppression','recover_music_gaps','bpm','first','tempo_map','meter_map','tempo_detection','tempo_octave_policy','downbeat_alignment','record_candidate_probabilities','configuration_recovery','audio_device','inference_backend','intent_mode','intent_strength')
     return {**{key:getattr(args,key,None) for key in keys},'effective_device':str(device)}

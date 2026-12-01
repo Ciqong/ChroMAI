@@ -38,6 +38,8 @@ def emit(kind,**values):
 def parser():
     from .defaults import LR_SCHEDULES, TRAIN_DEFAULTS
     result=argparse.ArgumentParser(description=__doc__)
+    result.add_argument('--family',choices=(FAMILY,'levare_v1'),default=FAMILY)
+    result.add_argument('--levare-preferences', help='Reviewed candidate comparison file for Levare training')
     result.add_argument("--manifest",required=True)
     result.add_argument("--validation-manifest")
     result.add_argument('--quality-enabled', action=argparse.BooleanOptionalAction, default=True,
@@ -144,6 +146,8 @@ def configure_trainable_parameters(model, scope):
                                 path[2] == 'norms' and path[3] in ('1', '2')))
         music_projection = path[0] in ('paired_music', 'entry_preview', 'future_configuration_head', 'local_writing',
                                        'spatial_history', 'intent','hand_plan','hand_memory')
+        if getattr(getattr(model, 'config', None), 'family', None) == 'levare_v1':
+            music_projection |= path[0].startswith('levare_')
         trainable = (path[0] == 'intent' if scope == 'intent_only'
                      else scope == 'all' or decoder_reading or music_projection)
         parameter.requires_grad_(trainable)
@@ -543,7 +547,7 @@ def train(args):
 
 
 def _same_training_run(saved, parent):
-    if saved.get('family') != FAMILY or saved.get('schema') != SCHEMA:
+    if saved.get('family') != parent.get('family') or saved.get('schema') != parent.get('schema'):
         return False
     if saved.get('training_run_id') and parent.get('training_run_id'):
         return saved['training_run_id'] == parent['training_run_id']
@@ -560,8 +564,8 @@ def _same_training_run(saved, parent):
 
 
 def _train(args):
-    from .training_output import WEIGHTS, check_destination, check_resume_work
-    from .model import ComposerV2Config,ComposerV2
+    from .training_output import weight_names, check_destination, check_resume_work
+    from .model import ComposerV2Config,build_model
     from .audio import AudioFeatureStore
 
     args.cuda_memory_budget_gb = getattr(args, 'cuda_memory_budget_gb', 0.0)
@@ -593,8 +597,11 @@ def _train(args):
     directory=Path(args.checkpoint_dir).resolve()
     parent_path=Path(args.resume or args.init_checkpoint).resolve() if args.resume or args.init_checkpoint else None
     source_directory=parent_path.parent if parent_path else None
-    artifacts=[directory/name for name in WEIGHTS]
-    check_destination(directory, 'resume' if args.resume else 'finetune' if args.init_checkpoint else 'fresh', parent_path)
+    family = getattr(args,'family',FAMILY)
+    from .checkpoint import schema_for
+    names = weight_names(family)
+    artifacts=[directory/name for name in names]
+    check_destination(directory, 'resume' if args.resume else 'finetune' if args.init_checkpoint else 'fresh', parent_path, family)
     requested_training_window = getattr(args, 'training_window_events', None)
     if (args.init_checkpoint and requested_training_window not in (None, args.refresh_events)
             and (directory == source_directory or any(path.exists() for path in artifacts))):
@@ -603,11 +610,13 @@ def _train(args):
     inherit_best = False
     inherited_best = None
     if parent:
+        if parent.get('family') != family:
+            raise ValueError('父检查点与所选模型族不同')
         checked=inspect_payload(parent)
         if not checked["valid"] or (args.resume and not checked["can_resume"]):raise ValueError("Parent checkpoint cannot initialize this training mode: "+str(checked.get("error")))
         if args.resume:
             check_resume_work(checked,args.epochs,args.max_steps)
-            source_best = source_directory / WEIGHTS[1]
+            source_best = source_directory / names[1]
             if source_best.is_file():
                 candidate = read(source_best)
                 inherit_best = (_same_training_run(candidate, parent) and
@@ -668,6 +677,14 @@ def _train(args):
         getattr(args, 'musical_relation_policy', 'auto'), getattr(args, 'musical_relation_fraction', None),
         feature='musical_relation', choices=MUSICAL_RELATION_CHOICES, default=MUSICAL_RELATION_FRACTION,
         sequence_policy=args.sequence_policy, saved_config=parent_contract, resume=bool(args.resume))
+    if family == 'levare_v1':
+        if args.sequence_policy != 'continuous_events_v1' or getattr(args,'intent_policy','auto') not in ('auto','off'):
+            raise ValueError('Levare uses continuous events and its integrated intent model')
+        if not parent:
+            for field, default in (('hand_plan_policy','contact_memory_v2'), ('spatial_policy','disk_geometry_v1'),
+                                   ('future_configuration_policy','audio_writing_v4'), ('music_context','song_paired_v2')):
+                if getattr(args,field,'auto') == 'auto':
+                    setattr(args,field,default)
     args.hand_plan_policy=hand_plan.resolve(getattr(args,'hand_plan_policy','auto'),saved=parent_model,resume=bool(args.resume))
     previous_hand=parent_model.get('hand_plan_policy','off')
     hand_migration=bool(parent and previous_hand!=args.hand_plan_policy)
@@ -710,6 +727,10 @@ def _train(args):
         raise ValueError('Changing musical relation, ordered future, or fine-tuning scope requires a new checkpoint directory')
     recovery_policy=timing_recovery.resolve(getattr(args,'timing_recovery','auto'),sequence_policy=args.sequence_policy,
         saved=parent_contract.get('timing_recovery','off'),resume=bool(args.resume))
+    if family == 'levare_v1':
+        recovery_policy = 'off'
+        args.musical_context_policy = 'off'
+        args.musical_context_probability = 0.
     if (args.init_checkpoint and recovery_policy!=parent_contract.get('timing_recovery','off')
             and (directory==source_directory or any(path.exists() for path in artifacts))):
         raise ValueError('更换前文纠错策略请使用新的微调输出目录')
@@ -827,6 +848,8 @@ def _train(args):
     if audio_block_migration and (args.resume or directory == source_directory or any(p.exists() for p in artifacts)):
         raise ValueError('Changing local audio sharing requires init-checkpoint in a new directory')
     config=ComposerV2Config.from_dict({key:getattr(args,key) for key in ("d_model","layers","nhead","dim_feedforward","dropout","window_beats","history_beats","future_beats","ticks_per_beat","max_tokens","audio_backend","mert_model","condition_policy","sequence_policy","refresh_events","onset_readout_policy","structure_policy","intensity_policy","audio_layers","song_layers","music_context_policy","local_audio_block_beats","attention_normalization","future_configuration_policy","future_configuration_weight","spatial_policy","intent_policy","hand_plan_policy")})
+    if family == 'levare_v1':
+        config = ComposerV2Config.from_dict(dict(config.to_dict(), family=family))
     parent_config = ComposerV2Config.from_dict(parent.get('model_config') or parent.get('config')).to_dict() if parent else None
     comparable_config = dict(config.to_dict())
     if migration: comparable_config['condition_policy'] = parent_policy
@@ -864,7 +887,8 @@ def _train(args):
     dataset_class=ComposerV2Dataset
     if args.sequence_policy=='continuous_events_v1':
         from .stream_data import StreamDataset
-        dataset_class=StreamDataset;options['refresh_events']=args.refresh_events
+        from maichart.levare.family import dataset_type
+        dataset_class=dataset_type(family);options['refresh_events']=args.refresh_events
         options['local_audio_block_beats'] = args.local_audio_block_beats
         options.update(timing_recovery_policy=recovery_policy,augmentation_seed=args.seed,
                        onset_readout_policy=args.onset_readout_policy,structure_policy=args.structure_policy,
@@ -880,6 +904,15 @@ def _train(args):
         if args.intent_policy != 'off':
             options['intent_policy'] = args.intent_policy
     train_options=dict(options)
+    feedback = getattr(args, 'levare_preferences', None)
+    if family == 'levare_v1':
+        if not feedback and args.resume:
+            feedback = parent.get('args', {}).get('levare_preferences')
+        if feedback:
+            args.levare_preferences = str(Path(feedback).resolve())
+            train_options['preference_file'] = args.levare_preferences
+    elif feedback:
+        raise ValueError('真人候选对照文件仅适用于 Levare')
     if args.sequence_policy=='continuous_events_v1':
         train_options.update(reference_augmentation=True, training_window_events=args.training_window_events,
             musical_context_policy=args.musical_context_policy,
@@ -1020,6 +1053,11 @@ def _train(args):
         contract['spatial_policy'] = args.spatial_policy
     if args.hand_plan_policy != 'off':
         contract['hand_plan_policy'] = args.hand_plan_policy
+    if family == 'levare_v1':
+        from maichart.levare.data import EVIDENCE_VERSION, SUPERVISION_VERSION
+        contract['levare'] = dict(architecture=1, audio_evidence=EVIDENCE_VERSION, supervision=SUPERVISION_VERSION)
+        if dataset.preference_identity is not None:
+            contract['levare']['preference_identity'] = dataset.preference_identity
     if hand_cache_contract:
         contract['hand_labels']=hand_cache_contract
     if args.intent_policy != 'off':
@@ -1045,7 +1083,7 @@ def _train(args):
     if args.resume and (not _same_data_identity(parent["data_identity"],identity)
                         or not compatible_contract(parent["training_contract"],contract)):
         raise ValueError("Exact resume data/optimizer/schedule contract changed; retain the parent and use compatible finetune in a new directory")
-    model=ComposerV2(config,codec).to(device)
+    model=build_model(config,codec).to(device)
     if hasattr(model,'hand_memory'):
         hashes=[getattr(s.audio,'identity',{}).get('audio_sha256') for s in dataset.songs]
         model.hand_training_recordings=set(hashes) if all(hashes) else None
@@ -1086,7 +1124,7 @@ def _train(args):
                 from .local_writing import migrate_state, validate_migration_source
                 if args.spatial_policy != 'off':
                     with torch.device('meta'):
-                        validate_migration_source(ComposerV2(ComposerV2Config.from_dict(parent_config), codec), parent_state)
+                        validate_migration_source(build_model(ComposerV2Config.from_dict(parent_config), codec), parent_state)
                 parent_state, writing_missing = migrate_state(model, parent_state)
                 expected_missing.update(writing_missing)
             if spatial_migration:
@@ -1165,9 +1203,17 @@ def _train(args):
     epoch_mass=float(state.get("epoch_weight_sum",0.))
     running_mass=0.
     running_relation_mass=0.
+    levare_names = ('levare_audio_loss', 'levare_plan_loss', 'levare_editor_loss', 'levare_preference_loss')
+    levare_totals = torch.zeros((2, len(levare_names)), device=device) if family == 'levare_v1' else None
+    levare_pending = torch.zeros_like(levare_totals) if levare_totals is not None else None
+    pending_human = False
     def supervision_audit():
         fraction=running_relation_mass/running_mass if running_mass else 0.
-        return dict(token_weight_sum=running_mass, musical_relation_extra_mass=running_relation_mass,
+        extra = {}
+        if levare_totals is not None:
+            sums, counts = levare_totals.tolist()
+            extra['levare_losses'] = {name: sums[i] / counts[i] for i, name in enumerate(levare_names) if counts[i]}
+        return dict(**extra, token_weight_sum=running_mass, musical_relation_extra_mass=running_relation_mass,
                     musical_relation_extra_fraction=fraction)
     def flush_epoch():
         state["epoch_loss_sum"]=float(epoch_loss_gpu)
@@ -1182,7 +1228,7 @@ def _train(args):
             saved_config.pop('hand_plan_policy',None)
         if args.intent_policy == 'off':
             saved_config.pop('intent_policy', None)
-        payload=dict(schema=SCHEMA,family=FAMILY,training_run_id=run_id,model_config=saved_config,config=saved_config,
+        payload=dict(schema=schema_for(family),family=family,training_run_id=run_id,model_config=saved_config,config=saved_config,
             codec=codec.to_dict(),model_state_dict=model.state_dict(),optimizer_state_dict=optimizer.state_dict(),
             scaler_state_dict=scaler.state_dict(),rng_state=rng_state(),training_state=dict(state),
             data_identity=identity,training_contract=contract,args=vars(args),best_basis=best_basis,
@@ -1291,6 +1337,12 @@ def _train(args):
                 replay_keys+=len(batch['layout_replay']['coordinates'])
                 running[7]+=metrics['layout_replay_changed']
             group_finite=group_finite&torch.isfinite(loss.detach())&cpu_valid
+            if levare_pending is not None:
+                for i, name in enumerate(levare_names):
+                    if name in metrics:
+                        levare_pending[0, i] += metrics[name].detach()
+                        levare_pending[1, i] += 1
+                pending_human |= 'levare_preference_loss' in metrics
             group_metrics[:7]+=torch.stack((metrics['token_loss']*mass,
                 metrics["time_loss"]*max(1.,time_mass),metrics["component_loss"]*max(1.,component_mass),metrics["phase_loss"]*max(1.,phase_mass),
                 metrics['curve_loss']*mass,loss.detach()*budget,metrics['future_configuration_loss']*mass))
@@ -1327,6 +1379,10 @@ def _train(args):
                 for group in optimizer.param_groups:group["lr"]=args.lr*factor
                 if finite:
                     scaler.step(optimizer);state["optimizer_steps"]+=1
+                    if levare_totals is not None:
+                        levare_totals += levare_pending
+                        if pending_human:
+                            model.levare_human_evidence.fill_(True)
                     epoch_loss_gpu+=group_metrics[0];epoch_mass+=group_mass
                     running[:7]+=group_metrics[:7];running_mass+=group_mass
                     running_mechanics_mass+=group_mechanics_mass
@@ -1345,6 +1401,9 @@ def _train(args):
                          optimizer_steps=state["optimizer_steps"],reason=reason)
                 scaler.update();optimizer.zero_grad(set_to_none=True)
                 group_metrics.zero_();group_finite.fill_(True)
+                if levare_pending is not None:
+                    levare_pending.zero_()
+                    pending_human = False
                 group_mechanics_mass=0.
                 if has_hand:hand_group.zero_()
                 if has_intent:

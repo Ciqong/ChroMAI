@@ -487,7 +487,7 @@ def _paths(layers, frames, start, end, count):
     return results, gaps(rivals), gaps(different_motion), contact_evidence, relation_evidence
 
 
-def analyze(stream, start, end, observed_end, beam_width, max_solutions, export_frames):
+def analyze(stream, start, end, observed_end, beam_width, max_solutions, export_frames, *, bottlenecks=False):
     if not all(math.isfinite(v) for v in (start, end, observed_end)) or end < start:
         raise ValueError("Hand recognition needs finite seconds and end >= start")
     if not (1 <= beam_width <= 128 and 1 <= max_solutions <= 16):
@@ -499,7 +499,7 @@ def analyze(stream, start, end, observed_end, beam_width, max_solutions, export_
     a = stream.pulse_seconds.searchsorted(warm, side="left")
     b = stream.pulse_seconds.searchsorted(horizon, side="right")
     frames, touches, njobs = _timeline(jobs, stream.pulses[a:b], warm, horizon, stream.star_heads, start, end)
-    layers = search(frames, warm, beam_width, export_frames)
+    layers = search(frames, warm, beam_width, export_frames or bottlenecks)
     if export_frames:
         routes, gaps, motion_gaps, contact_evidence, relation_evidence = _paths(
             layers, frames, start, end, max_solutions
@@ -599,7 +599,7 @@ def analyze(stream, start, end, observed_end, beam_width, max_solutions, export_
         alternation_ratio=stats[0] / stats[1] if stats[1] else 0.0,
         mean_hemi_penalty=hemi / max(1, scored),
     )
-    return dict(
+    result = dict(
         score=float(known * score + (1 - known) * 0.5),
         coverage=coverage,
         solutions=sols,
@@ -610,3 +610,16 @@ def analyze(stream, start, end, observed_end, beam_width, max_solutions, export_
             single_sided="unknown_probability",
         ),
     )
+    if bottlenecks:
+        # An expensive edge on the cheapest path does not justify an edit
+        # when a different complete retained path avoids that edge.
+        reachable = set(range(len(layers[-1])))
+        unavoidable = []
+        for i in reversed(range(len(frames))):
+            edges = [edge for index in reachable for edge in layers[i + 1][index].edges]
+            reachable = {parent for parent, _, _ in edges}
+            second = frames[i][0]
+            if start <= second <= end and edges:
+                unavoidable.append((second, min(cost for _, _, cost in edges)))
+        result['bottlenecks'] = unavoidable[::-1]
+    return result

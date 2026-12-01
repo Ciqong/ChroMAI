@@ -82,8 +82,9 @@ def _facts(t, last, active):
 
 
 class Timeline:
-    def __init__(self, codec, clock):
+    def __init__(self, codec, clock, *, target_cursor=None):
         self.codec, self.clock = codec,clock
+        self.target_cursor = target_cursor
         self.states = []
 
     def extend(self, ids, retained=0, masked=frozenset()):
@@ -96,6 +97,11 @@ class Timeline:
             if token in (codec.carry_id,codec.ctx_id,codec.ref_id,codec.tgt_id):
                 # Reference exemplars run on a separate clock. Never install their hands.
                 s = s._replace(region=token,opened=-1,valid=False,row=EMPTY)
+                if token == codec.tgt_id and self.target_cursor is not None:
+                    second = self.clock.at(self.target_cursor)
+                    active = tuple(row for row in s.active if row[2] > second + 1e-8)
+                    s = s._replace(second=second, bpm=self.clock.bpm(self.target_cursor), active=active,
+                                   row=tuple(_facts(second, s.last, active)))
             elif s.region != codec.ref_id:
                 if token == codec.at_id:
                     s = s._replace(opened=i,valid=True,row=EMPTY)

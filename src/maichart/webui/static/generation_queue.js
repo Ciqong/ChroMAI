@@ -15,7 +15,7 @@
     "写法与候选": {
       count:"v2GenerateCount", parallel:"v2GenerateParallel", candidates:"v2GenerateCandidates", phrase_search:"v2GeneratePhraseSearch",
       phrase_rank_policy:"v2GeneratePhraseRankPolicy", phrase_beats:"v2GeneratePhraseBeats", phrase_commit_beats:"v2GeneratePhraseCommitBeats",
-      self_refine:"v2GenerateSelfRefine", configuration_recovery:"v2GenerateConfigurationRecovery", intent_mode:"v2GenerateIntentMode",
+      self_refine:"v2GenerateSelfRefine", levare_review:"v2GenerateLevareReview", configuration_recovery:"v2GenerateConfigurationRecovery", intent_mode:"v2GenerateIntentMode",
       reference_selection:"v2GenerateReferenceSelection", reference_strength:"v2GenerateReferenceStrength",
       recent_configuration_strength:"v2GenerateRecentConfigurationStrength", eos_suppression:"v2GenerateEosSuppression",
       recover_music_gaps:"v2GenerateRecoverMusicGaps",
@@ -56,6 +56,10 @@
   register("Radar / Style", "radar_style_guidance", "v2RadarStyleGuidance", "启用 Radar / Style 引导");
   for (const [key,label] of [...radarKeys, ...styleKeys]) register("Radar / Style", "condition."+key, key, label);
 
+  const legacyDraftFields = new Set(["phrase_beats", "phrase_commit_beats", "self_refine"]);
+  function appliesToFamily(key, family) {
+    return family === "levare_v1" ? !legacyDraftFields.has(key) : key !== "levare_review";
+  }
   const defaults = {level:13.3, count:1, parallel:1, candidates:2, temperature:.9, action_temperature:.9, seed:null};
   const summaryKeys = ["level","count","candidates","temperature","action_temperature","seed"];
   const songInputs = new Set(["title","artist","bpm","first","tempo_map","meter_map","intensity_profile","intensity_strength"]);
@@ -130,6 +134,7 @@
     const values = {}, source = {};
     function add(settings, owner) {
       for (const [key,value] of Object.entries(settings || {})) {
+        if (!appliesToFamily(key, state.modelFamily)) continue;
         values[key] = value;
         source[key] = owner;
       }
@@ -142,7 +147,7 @@
   }
   function request() {
     return {songs:state.songs.map(song=>{
-      const settings = {model_family:"chart_composer_v2", audio:song.audio, condition:{}};
+      const settings = {model_family:state.modelFamily || "chart_composer_v2", audio:song.audio, condition:{}};
       const {values,source}=compose(song);
       for (const [key,value] of Object.entries(values)) {
         if (key.startsWith("condition.")) {
@@ -239,6 +244,7 @@
     return table;
   }
   function render() {
+    $("batchModelFamily").value = state.modelFamily || "chart_composer_v2";
     $("batchCheckpoint").value = state.base.checkpoint || "";
     $("batchLayers").replaceChildren(layerList(state.layers,"全批"));
     $("batchSongCount").textContent = state.songs.length ? String(state.songs.length) : "";
@@ -359,7 +365,9 @@
   function editSettings(mode, item = null, single = false) {
     const isPreset = mode==="preset", isSong = mode==="song";
     const working = {...(isPreset ? item?.values : isSong ? item.overrides : state.base)};
-    const registered = [...fields.entries()].filter(([key,f])=>isSong || !f.rowOnly);
+    const family = single ? currentGenerationFamily() : state.modelFamily;
+    const registered = [...fields.entries()].filter(([key, f]) =>
+      (isSong || !f.rowOnly) && appliesToFamily(key, family));
     const content = node("div");
     const error = node("p",undefined,"batch-error");
     error.setAttribute("role","alert");
@@ -502,7 +510,7 @@
   }
 
   function applyToSingle(values) {
-    if (currentGenerationFamily()!=="chart_composer_v2") throw new Error("请在生成页选择 Composer v2 模型");
+    if (!usesComposerV2Controls(currentGenerationFamily())) throw new Error("请在生成页选择 Composer v2 或 Levare v1 模型");
     const skipped=[];
     function apply(key, value) {
       if (key.startsWith("condition.")) {
@@ -514,7 +522,7 @@
         return;
       }
       const input = fields.get(key)?.source;
-      if (!input || input.disabled) {skipped.push(fieldName(key));return;}
+      if (!input || input.disabled || !appliesToFamily(key, currentGenerationFamily())) {skipped.push(fieldName(key));return;}
       if (input.type==="checkbox") input.checked=value;
       else input.value=value ?? "";
     }
@@ -709,22 +717,24 @@
   }
 
   $("batchGenerationModeTab").onclick=()=>setWorkspaceMode("batch");
+  $("batchModelFamily").onchange=e=>{state.modelFamily=e.target.value;dirty();};
   $("batchCheckpoint").onchange=e=>{state.base.checkpoint=e.target.value.trim();dirty();};
   $("batchPresetNew").onclick=()=>editSettings("preset");
   $("batchPresetLibrary").onclick=()=>openLibrary();
   $("batchSinglePresets").onclick=()=>openLibrary(true);
   $("batchEditBase").onclick=()=>editSettings("base");
   $("batchCopyBase").onclick=()=>{
-    if (currentGenerationFamily()!=="chart_composer_v2") {report("请先在生成页选择 Composer v2 模型。",true);return;}
+    if (!usesComposerV2Controls(currentGenerationFamily())) {report("请先在生成页选择 Composer v2 或 Levare v1 模型。",true);return;}
     const checkpoint=$("checkpointPath").value.trim();
     const values={};
     for (const [key,f] of fields) {
-      if (f.rowOnly || f.source.disabled) continue;
+      if (f.rowOnly || f.source.disabled || !appliesToFamily(key, currentGenerationFamily())) continue;
       const value=liveValue(key);
       if (value===null && !["seed","action_temperature","action_top_p"].includes(key)) continue;
       if (!Number.isNaN(value) && value!=="") values[key]=value;
     }
     state.base={...values,checkpoint:checkpoint || state.base.checkpoint || ""};
+    if (checkpoint || !state.base.checkpoint) state.modelFamily=currentGenerationFamily();
     report("已复制生成页设置到基准。");
     dirty();
   };
@@ -738,7 +748,10 @@
       const song={};
       for (const key of songInputs) if (p[key]!==undefined && p[key]!==null) song[key]=p[key];
       if ($("seed").value.trim()) song.seed=p.seed;
-      if (!state.base.checkpoint && p.checkpoint) state.base.checkpoint=p.checkpoint;
+      if (!state.base.checkpoint && p.checkpoint) {
+        state.base.checkpoint=p.checkpoint;
+        if (usesComposerV2Controls(p.model_family)) state.modelFamily=p.model_family;
+      }
       addSong(p.audio,p.title || $("audioPath").dataset.originalName || fileName(p.audio),song);
       dirty();
     } catch (ex) {report(ex.message,true);}

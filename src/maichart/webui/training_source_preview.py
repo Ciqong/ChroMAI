@@ -730,7 +730,7 @@ def inspect_training_sources(payload, runtime):
     from maichart.composer_v2 import chart_dialect
     from maichart.composer_v2.train import resolve_zero_unmarked_policy
     from .composer_api import _path
-    from .composer_v2_api import _choice, _integer, inspection
+    from .composer_v2_api import _choice, _family, _inspect_for_family, _integer
 
     settings = payload["training_source_preview"]
     if not isinstance(settings, dict):
@@ -741,7 +741,8 @@ def inspect_training_sources(payload, runtime):
     checked = {}
     sequence = "continuous_events_v1"
     if mode != "fresh":
-        checked = inspection(_path(settings.get("init_checkpoint"), "训练检查点", exists=True))
+        checkpoint = _path(settings.get("init_checkpoint"), "训练检查点", exists=True)
+        checked = _inspect_for_family(checkpoint, _family(payload))
         if not checked.get("valid") or not checked.get("can_resume" if resume else "can_init"):
             raise ValueError("检查点不支持所选训练方式：" + str(checked.get("errors") or checked.get("error")))
         saved, parent = checked.get("args") or {}, checked.get("training_contract") or {}

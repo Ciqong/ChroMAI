@@ -58,7 +58,7 @@ const ComposerReferenceTempo = (() => {
     updateControls();
   }
 
-  function updateControls(v2 = currentGenerationFamily() === "chart_composer_v2") {
+  function updateControls(v2 = usesComposerV2Controls(currentGenerationFamily())) {
     const used = current();
     const applied = Boolean(used && v2);
     byId("v2AutomaticClockFields").hidden = applied;
