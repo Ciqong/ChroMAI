@@ -7,8 +7,9 @@ from torch.nn import functional as F
 
 from maichart.composer_v2.hand_timeline import HOLD_PAD, N_HOLD, WAIT, TRACE
 from maichart.composer_v2.model import ComposerV2, positions
-from .data import MUSIC_DIM, RELATION_DIM, MAX_CHANGES, audio_evidence
+from .data import ACTION_ROLES, LIFT, MUSIC_DIM, RELATION_DIM, MAX_CHANGES, audio_evidence
 from .training_gru import TrainingGRU
+from .selection import ActionSelector, choose_actions
 
 
 def _gather(values, indices):
@@ -36,6 +37,12 @@ class Levare(ComposerV2):
         self.levare_repeat = nn.Linear(width, width, bias=False)
         self.levare_summary = nn.Parameter(torch.randn(4, width) / math.sqrt(width))
         self.levare_input = nn.Linear(width, 32)
+        if config.levare_action_grounding:
+            self.levare_local_action = nn.Linear(width, 32, bias=False)
+            nn.init.zeros_(self.levare_local_action.weight)
+            self.register_buffer('levare_action_roles', torch.tensor(ACTION_ROLES), persistent=False)
+        if config.levare_action_selection:
+            self.levare_selector = ActionSelector()
         self.levare_planner = nn.GRU(32, 32, batch_first=True)
         self._training_gru = TrainingGRU()
         self.levare_code_scores = nn.Linear(32, 64)
@@ -125,49 +132,144 @@ class Levare(ComposerV2):
             states = self.levare_planner(recurrent_input)[0]
         else:
             states = self._training_gru(self.levare_planner, recurrent_input)
+        mask = batch['levare_music_mask']
+        if self.config.levare_action_grounding:
+            # Local acoustic contrast survives even when the old recurrent
+            # state has learnt a near-constant song-wide prior.
+            mean = (vectors * mask[..., None]).sum(1, keepdim=True) / mask.sum(1)[:, None, None].clamp_min(1)
+            states = states + self.levare_local_action(F.layer_norm(vectors - mean, (vectors.size(-1),)))
         ops = self.levare_operations(states).reshape(*states.shape[:2], 4, 4)
         scores = self.levare_code_scores(states).float()
+        clean_scores = scores
         if seed is not None:
             generator = torch.Generator(device=scores.device).manual_seed(seed)
             uniform = torch.rand(scores.shape, device=scores.device, generator=generator)
             scores = scores - .4 * (-uniform.clamp_min(1.e-6).log()).clamp_min(1.e-6).log()
-        probabilities = scores.softmax(-1)
-        codes = probabilities.argmax(-1)
-        choice = self.levare_codes(codes)
-        soft = probabilities.to(choice.dtype) @ self.levare_codes.weight
-        choice = choice + (soft - soft.detach())
-        mask = batch['levare_music_mask']
-        change = 1. - ops.float().softmax(-1)[..., 0]
-        all_changes = change.masked_fill(~mask[..., None], -1.).flatten(1)
-        importance, address = all_changes.topk(min(MAX_CHANGES, all_changes.shape[1]))
-        index, subject = address // 4, address % 4
         row = torch.arange(len(mask), device=mask.device)[:, None]
-        selected_ops = ops[row, index, subject, 1:].softmax(-1)
-        operation = selected_ops.argmax(-1)
-        role_context = self.levare_object(subject) + selected_ops @ self.levare_operation.weight
-        idea = _gather(choice, index) + role_context
-        # Free code and release carry no prescribed gesture. The operation
-        # remains addressable so the preceding idea can actually expire.
-        free = (operation == 2) | (_gather(codes, index) == 0)
-        content = torch.where(free[..., None], torch.zeros_like(idea), idea)
+        evidence = None
+        if self.config.levare_action_selection:
+            lift, occurrence, profile, durations = self.levare_selector(states, batch)
+            # Compare square-root occurrence rates here and at an arbitrary
+            # point of this song. This gives rare actions room while requiring
+            # absolute evidence, even for a highly distinctive sound.
+            evidence = occurrence.sigmoid().sqrt() * (-torch.expm1(-.5 * lift.clamp(-15., 15.)))
+            # A seeded run can choose another supported idea before roles
+            # and the song-wide budget are decided. Share that preference
+            # throughout one musical passage. A draw never creates support.
+            preferences = None
+            if seed is not None:
+                preferences = (scores - clean_scores)[..., 1:1+len(ACTION_ROLES)]
+            elif self.training:
+                draw = torch.rand_like(evidence).clamp(1e-6, 1.-1e-6)
+                preferences = -.4 * (-draw.log()).log()
+            proposed = evidence
+            if preferences is not None:
+                style = _gather(preferences, batch['levare_music_section']).clamp(-2., 2.)
+                proposed = torch.where(evidence > 0., evidence * style.exp(), evidence)
+            importance, index, subject, operation, slot_scores = choose_actions(
+                proposed, clean_scores, ops, mask, self.levare_action_roles)
+            role_context = self.levare_object(subject) + self.levare_operation(operation)
+        else:
+            change = 1. - ops.float().softmax(-1)[..., 0]
+            all_changes = change.masked_fill(~mask[..., None], -1.).flatten(1)
+            importance, address = all_changes.topk(min(MAX_CHANGES, all_changes.shape[1]))
+            index, subject = address // 4, address % 4
+            selected_ops = ops[row, index, subject, 1:].softmax(-1)
+            operation = selected_ops.argmax(-1)
+            role_context = self.levare_object(subject) + selected_ops @ self.levare_operation.weight
+            slot_scores = _gather(scores, index)
+        if self.config.levare_action_grounding and evidence is None:
+            # Only the eight grounded codes have declared roles. Leave all
+            # other codes (including free) open to the writer.
+            applicable = ((subject[..., None] == self.levare_action_roles[:, 0]) &
+                          (operation[..., None] == self.levare_action_roles[:, 1]))
+            forbidden = F.pad(~applicable, (1, slot_scores.size(-1) - 1 - len(ACTION_ROLES)))
+            slot_scores = slot_scores.masked_fill(forbidden, -1.e4)
+        slot_codes = slot_scores.argmax(-1)
+        choice = self.levare_codes(slot_codes)
+        soft = slot_scores.softmax(-1).to(choice.dtype) @ self.levare_codes.weight
+        choice = choice + (soft - soft.detach())
+        idea = choice + role_context
         # A second interpretation can take over when the notes actually
         # written leave a different hand occupied at this point.
-        runner_up = scores.topk(2, dim=-1).indices[..., 1]
-        alternate = self.levare_codes(_gather(runner_up, index))
-        alternate = torch.where(free[..., None], torch.zeros_like(alternate),
-                                idea - _gather(choice, index) + alternate)
-        beats = batch['levare_music_beats'].gather(1, index)
+        runner_up = slot_scores.topk(2, dim=-1).indices[..., 1]
+        if self.config.levare_action_selection:
+            runner_up = torch.where(slot_scores.gather(-1, runner_up[..., None]).squeeze(-1) < -1.e3, slot_codes, runner_up)
+        alternate = idea - choice + self.levare_codes(runner_up)
         active = importance > .5
+        # Demonstrate what an action means to the actual AR writer. Other
+        # rows in training and all ordinary evaluation use the predicted plan.
+        if self.training and 'levare_plan_actions' in batch:
+            known = batch['levare_plan_mask']
+            guide = known.any(1, keepdim=True) & (torch.rand((len(mask), 1), device=mask.device) < .5)
+            def mix(predicted, field):
+                target = F.pad(batch['levare_plan_' + field], (0, predicted.size(1) - known.size(1)))
+                return torch.where(guide, target, predicted)
+            index = mix(index, 'positions')
+            subject = mix(subject, 'objects')
+            operation = mix(operation, 'ops')
+            slot_codes = mix(slot_codes, 'actions')
+            importance = mix(importance, 'weights')
+            active = mix(active, 'mask')
+            demo_role = self.levare_object(subject) + self.levare_operation(operation)
+            # Some demonstrations carry only the code. A second role embedding
+            # cannot then stand in for the action when learning to write notes.
+            demo_role = demo_role * (torch.rand_like(importance[:, :1]) > .5)[..., None]
+            demo = self.levare_codes(slot_codes) + demo_role
+            role_context = torch.where(guide[..., None], demo_role, role_context)
+            idea = torch.where(guide[..., None], demo, idea)
+            alternate = torch.where(guide[..., None], demo, alternate)
+        ending = operation == 2
+        grounded_lift = ending & (slot_codes == LIFT) & self.config.levare_action_grounding
+        free = (ending & ~grounded_lift) | (slot_codes == 0)
+        content = idea.masked_fill(free[..., None], 0.)
+        alternate = alternate.masked_fill(free[..., None], 0.)
+        beats = batch['levare_music_beats'].gather(1, index)
         supersedes = ((subject[:, :, None] == subject[:, None, :]) & active[:, None, :]
                       & (beats[:, None, :] > beats[:, :, None]))
         expires = beats[:, None, :].masked_fill(~supersedes, float('inf')).amin(-1)
-        return dict(idea=content, alternate=alternate, role_context=role_context,
-                    subject=subject, operation=operation, code=_gather(codes, index),
+        if self.config.levare_action_grounding:
+            # Ending an occupation expires its preceding idea, then gives the
+            # writer a release cue up to the next audible landmark.
+            next_index = (index + 1).minimum(mask.sum(1, keepdim=True) - 1)
+            next_beat = batch['levare_music_beats'].gather(1, next_index)
+            expires = torch.where(grounded_lift, expires.minimum(next_beat), expires)
+        if self.config.levare_action_selection:
+            superseded_at = expires
+            planned_end = self.levare_selector.release_beats(batch, index, slot_codes, durations, beats, evidence[..., LIFT-1])
+            expires = expires.minimum(planned_end)
+        plan = dict(idea=content, alternate=alternate, role_context=role_context,
+                    subject=subject, operation=operation, code=slot_codes,
                     beats=beats, expires=expires,
                     seconds=batch['levare_music_seconds'].gather(1, index),
                     strength=importance.clamp_min(0.), active=active,
                     global_music=global_music, vectors=vectors, ops=ops, music_beats=batch['levare_music_beats'], repeat=batch['levare_music_repeat'],
-                    relation=self.levare_relation(choice + states), mask=mask)
+                    code_scores=scores, mask=mask)
+        if evidence is not None:
+            plan['action_evidence'] = evidence
+            plan['action_lift'] = lift
+            plan['action_occurrence'] = occurrence
+            plan['sustain_logtime'] = durations
+            plan['planned_end'] = planned_end
+            plan['landmark_index'] = index
+            plan['superseded_at'] = superseded_at
+            plan['section_profile'] = profile
+            plan['section_id'] = batch['levare_music_section']
+            plan['music_seconds'] = batch['levare_music_seconds']
+            # Supervise the stated musical intention from charts. The
+            # execution loss learns how to read it; it cannot quietly change
+            # its meaning to make the next-token exercise easier.
+            execution = profile.detach()
+            if self.training and 'levare_section_target' in batch and 'levare_plan_actions' in batch:
+                demonstrated = guide & batch['levare_section_observed']
+                execution = torch.where(demonstrated[..., None], batch['levare_section_target'], execution)
+            typical = (execution * mask[..., None]).sum(1, keepdim=True) / mask.sum(1)[:, None, None].clamp_min(1)
+            plan['section_instruction'] = self.levare_selector.write_section(execution - typical)
+        if not self.training:
+            # Keep the full-landmark diagnostic available to previous probes.
+            leading = self.levare_codes(scores.argmax(-1))
+            plan['relation'] = self.levare_relation(leading if self.config.levare_action_grounding else leading + states)
+        return plan
 
     def encode_audio(self, batch):
         cache = super().encode_audio(batch)
@@ -216,10 +318,17 @@ class Levare(ComposerV2):
             if not code:
                 alternate[:, slot] = 0.
         codes[:, slot] = code
+        duration_edit = {}
+        if self.config.levare_action_selection:
+            source = dict(levare_music_seconds=plan['music_seconds'], levare_music_beats=plan['music_beats'],
+                          levare_music_mask=plan['mask'])
+            tail = self.levare_selector.release_beats(source, plan['landmark_index'], codes, plan['sustain_logtime'],
+                                                       plan['beats'], plan['action_evidence'][..., LIFT-1])
+            duration_edit = dict(planned_end=tail, expires=tail.minimum(plan['superseded_at']))
         # The original branch and its causal cache remain usable. Re-encode the
         # retained symbolic prefix on this fork before the first divergent draw.
         return {**{key: value for key, value in cache.items() if key != 'decode_state'},
-                'levare_plan': {**plan, 'idea': idea, 'alternate': alternate, 'code': codes}}
+                'levare_plan': {**plan, 'idea': idea, 'alternate': alternate, 'code': codes, **duration_edit}}
 
     def read_intentions(self, x, beats, batch, cache, start):
         plan = cache['levare_plan']
@@ -241,11 +350,23 @@ class Levare(ComposerV2):
             # future positions remain available for preparation and anticipation.
             valid = plan['active'][:, None, :] & (beats[..., None] < plan['expires'][:, None, :])
             logits = logits - torch.log1p(delta.abs()) + plan['strength'][:, None].clamp_min(.001).log()
-            weights = logits.masked_fill(~valid, -1.e4).softmax(-1) * valid
+            logits = logits.masked_fill(~valid, -1.e4)
+            if self.config.levare_action_selection:
+                free = self.levare_selector.abstain_logit.expand_as(logits[..., :1])
+                probabilities = torch.cat((logits, free), -1).softmax(-1)
+                weights = probabilities[..., :-1] * valid
+            else:
+                weights = logits.softmax(-1) * valid
             # Reconcile the initial intentions with the committed state of this
             # branch. Re-reading a prediction cannot itself create a new fact.
             choices = weights @ torch.cat((material, plan['alternate']), -1)
             intention, alternate = choices.chunk(2, dim=-1)
+            if self.config.levare_action_selection:
+                ordinary = probabilities[..., -1:] * self.levare_selector.uncommitted
+                grid = plan['music_beats'].masked_fill(~plan['mask'], float('inf')).contiguous()
+                at = (torch.searchsorted(grid, beats.contiguous(), right=True)-1).clamp_min(0)
+                direction = _gather(plan['section_instruction'], at)
+                intention, alternate = intention + ordinary + direction, alternate + ordinary + direction
             update = self.levare_feedback(torch.cat((intention, facts), -1)).sigmoid()
             revised = intention + facts.amax(-1, keepdim=True) * update * (alternate - intention)
             x = x + .4 * float(batch.get('intent_strength', 1.)) * self.levare_write(revised).tanh()
@@ -399,6 +520,37 @@ class Levare(ComposerV2):
         tokens = torch.tensor([token for event in groups for token in event], device=device)
         return F.embedding_bag(tokens, self.embedding.weight, lengths.cumsum(0) - lengths, mode='mean')[None]
 
+    def _writer_pair_loss(self, batch, cache, examples):
+        # Compare the actual writer at a human-authored decision. Both reads
+        # get identical audio, notes, role, position, facts and dropout masks.
+        ids = batch['input_ids']
+        row, pos, a, b, token_a, token_b = torch.tensor(examples, device=ids.device).T
+        indices = row * ids.size(1) + pos
+        probe, scoped = self._edit_prefix(batch, cache, indices, None)
+        plan = scoped['levare_plan']
+        beats = batch['token_beats'].new_zeros((len(ids), 1))
+        beats[row, 0] = batch['token_beats'][row, pos]
+        common = dict(plan, beats=beats, expires=torch.full_like(beats, float('inf')),
+                      active=torch.ones_like(beats, dtype=torch.bool), strength=torch.ones_like(beats))
+        sample_index = torch.arange(len(row), device=row.device)
+        def compare(codes):
+            full = torch.zeros(len(ids), dtype=torch.long, device=ids.device)
+            full[row] = codes
+            material = self.levare_codes(full)[:, None]
+            view = dict(scoped, levare_plan=dict(common, idea=material, alternate=material))
+            logits = self.decode(probe, view, incremental=False).float()
+            return logits[sample_index, token_a] - logits[sample_index, token_b]
+        # Only one extra decode retains activations. Randomize which branch
+        # learns, restoring the RNG before its matched read.
+        train_a = bool(torch.rand(()) < .5)
+        devices = [] if ids.device.type == 'cpu' else [ids.device.index]
+        with torch.random.fork_rng(devices=devices, device_type=ids.device.type if devices else 'cuda'), torch.no_grad():
+            reference = compare(b if train_a else a)
+        live = compare(a if train_a else b)
+        margin = live - reference if train_a else reference - live
+        mass = batch['token_weights'][row, pos] * batch['sample_weight'][row]
+        return ((.7 - margin).relu() * mass).sum() / mass.sum().clamp_min(1.)
+
     def _preference_loss(self, pairs, plan):
         device = self.embedding.weight.device
         losses = []
@@ -461,6 +613,8 @@ class Levare(ComposerV2):
         plan = cache['levare_plan']
         if 'labels' not in batch:
             return result
+        if self.training and self.config.levare_action_grounding and batch.get('levare_writer_pairs'):
+            result['levare_writer_pair_loss'] = self._writer_pair_loss(batch, cache, batch['levare_writer_pairs'])
         if batch.get('levare_preferences'):
             result['levare_preference_loss'] = self._preference_loss(batch['levare_preferences'], plan)
         result['levare_editor_loss'] = self._draft_training(batch, plan, cache)
@@ -468,6 +622,15 @@ class Levare(ComposerV2):
         weights = batch.get('sample_weight', plan['vectors'].new_ones(len(mask)))
         if 'mechanics_rows' in batch:
             weights = weights * ~batch['mechanics_rows'].bool()
+        if self.config.levare_action_selection and 'levare_action_evidence' in batch:
+            result['levare_selection_loss'] = self.levare_selector.loss(
+                plan['action_lift'], plan['action_occurrence'], batch['levare_action_evidence'],
+                batch['levare_action_observed'] & plan['mask'], weights)
+            result['levare_selection_loss'] += self.levare_selector.sections.loss(plan['section_profile'], batch, weights)
+            durations = batch['levare_sustain_logtime']
+            mass = (durations >= 0) * plan['mask'][..., None] * weights[:, None, None]
+            cost = F.smooth_l1_loss(plan['sustain_logtime'], durations, reduction='none')
+            result['levare_selection_loss'] += (cost * mass).sum() / mass.sum().clamp_min(1.)
         sound = self.levare_sound_readout(plan['vectors'])
         truth = batch['levare_music'][..., -9:].float().tanh()
         weight = mask * weights[:, None]
@@ -479,7 +642,14 @@ class Levare(ComposerV2):
             rows = torch.arange(len(idx), device=idx.device)[:, None]
             reliable = batch['levare_plan_weights'] * batch['levare_plan_mask'] * weights[:, None]
             owner = batch['levare_plan_owner']
-            reliable = reliable * owner[:, None]
+            # The owner sees the complete chart once; other examples learn
+            # from changes inside their actual positive-weight target span.
+            times = batch['levare_token_seconds']
+            target = batch['labels'].ne(-100) & batch['token_weights'].gt(0)
+            lo = times.masked_fill(~target, float('inf')).amin(1, keepdim=True)
+            hi = times.masked_fill(~target, -float('inf')).amax(1, keepdim=True)
+            stamps = batch['levare_plan_seconds']
+            reliable = reliable * (owner[:, None] | ((stamps >= lo) & (stamps <= hi)))
             probs = plan['ops'][rows, idx, subject]
             costs = F.cross_entropy(probs.flatten(0, 1).float(), (1 + batch['levare_plan_ops']).flatten(),
                                     reduction='none').reshape_as(idx)
@@ -489,7 +659,24 @@ class Levare(ComposerV2):
             salience = plan['ops'][..., 1:].float().logsumexp(-1) - plan['ops'][..., 0]
             log_pointer = salience.masked_fill(~plan['mask'][..., None], -1.e4).log_softmax(1)
             position_cost = -log_pointer[rows, idx, subject]
-            desc = F.smooth_l1_loss(_gather(plan['relation'], idx), batch['levare_plan_relation'],
+            action = batch['levare_plan_actions']
+            grounded = F.cross_entropy(_gather(plan['code_scores'], idx).transpose(1, 2).float(), action,
+                                       reduction='none')
+            if self.config.levare_action_grounding:
+                # Compete across subjects at the same time, and across known
+                # landmarks for the same action. A constant per-song bias
+                # cannot distinguish two different demonstrated passages.
+                logits = _gather(plan['ops'].float(), idx)
+                odds = (logits[..., 1:] - logits[..., :1]).flatten(2)
+                joint = F.cross_entropy(odds.transpose(1, 2), 3 * subject + batch['levare_plan_ops'],
+                                        reduction='none')
+                observed = batch['levare_plan_mask']
+                evidence = _gather(plan['code_scores'], idx).float().masked_fill(~observed[..., None], -1.e4)
+                where = -evidence.log_softmax(1).gather(2, action[..., None]).squeeze(-1)
+                grounded = grounded + joint + .5 * where
+            # Read only the demonstration's embedding, with no continuous
+            # audio state available to answer in place of the code.
+            desc = F.smooth_l1_loss(self.levare_relation(self.levare_codes(action)).float(), batch['levare_plan_relation'],
                                     reduction='none').mean(-1)
             # A small change budget counteracts proposals at every audio frame.
             # Unlabelled positions are not labelled "wrong" or "stop".
@@ -497,13 +684,14 @@ class Levare(ComposerV2):
             budget = ((density * plan['mask']).sum(1) / plan['mask'].sum(1).clamp_min(1) -
                       batch['levare_plan_mask'].sum(1) / (4 * plan['mask'].sum(1).clamp_min(1))).relu()
             supervised = owner * (reliable.sum(1) > 0)
-            result['levare_plan_loss'] = (reliable * (costs + desc + .25 * position_cost)).sum() / reliable.sum().clamp_min(1.)
+            result['levare_plan_loss'] = (reliable * (costs + grounded + desc + .25 * position_cost)).sum() / reliable.sum().clamp_min(1.)
             result['levare_plan_loss'] += (budget * supervised).sum() / supervised.sum().clamp_min(1)
         return result
 
     def loss(self, output, batch):
         total, metrics = super().loss(output, batch)
-        for name, strength in (('levare_audio_loss', .04), ('levare_plan_loss', .12),
+        for name, strength in (('levare_audio_loss', .04), ('levare_plan_loss', .12), ('levare_writer_pair_loss', .06),
+                               ('levare_selection_loss', .15),
                                ('levare_editor_loss', .08), ('levare_preference_loss', .12)):
             if name in output:
                 total = total + strength * output[name]

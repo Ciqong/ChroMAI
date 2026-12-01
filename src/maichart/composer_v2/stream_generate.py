@@ -1381,6 +1381,10 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
         if levare_plan is not None:
             fields = ('seconds', 'beats', 'subject', 'operation', 'code', 'active', 'strength')
             values = [levare_plan[key][0].detach().cpu().tolist() for key in fields]
+            if 'planned_end' in levare_plan:
+                fields += ('planned_release_beat',)
+                ends = levare_plan['planned_end'][0].masked_fill(~levare_plan['active'][0], float('inf'))
+                values.append([v if math.isfinite(v) else None for v in ends.tolist()])
             operations = sorted((dict(zip(fields, row, strict=True)) for row in zip(*values, strict=True)),
                                 key=lambda event: (event['beats'], event['subject']))
             music_beats = levare_plan['music_beats'][0].detach().cpu().tolist()
@@ -1392,6 +1396,16 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
             active_operations=active, operations=operations, music_beats=music_beats,
             feedback_inputs=['held_pad', 'hold_count', 'pending_slide', 'active_slide'],
             spatial_policy=dataset.spatial_policy)
+        if levare_plan is not None and 'section_profile' in levare_plan:
+            from maichart.levare.sections import PROFILE
+            ids = levare_plan['section_id'][0]
+            starts = torch.cat((torch.ones_like(ids[:1], dtype=torch.bool), ids[1:] != ids[:-1]))
+            times = levare_plan['music_seconds'][0, starts].tolist()
+            rates = levare_plan['section_profile'][0, starts].float().expm1().tolist()
+            report['phrase_intent']['policy'] = 'levare_section_landmark_intentions_v1'
+            report['phrase_intent']['sections'] = [
+                dict(start_sec=a, end_sec=b, expected_per_sec=dict(zip(PROFILE, r, strict=True)))
+                for a,b,r in zip(times, times[1:]+[audio.duration_sec], rates, strict=True)]
     else:
         intent_plan = sampler_options.get('intent_options', {}).get('intent_plan')
         report['phrase_intent'] = dict(requested=intent_mode, policy=checkpoint_intent,

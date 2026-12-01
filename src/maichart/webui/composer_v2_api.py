@@ -236,6 +236,8 @@ def _estimate_model(payload, mode):
     scope = 'all'
     backbone = {}
     if mode != 'generate':
+        if family == 'levare_v1' and mode != 'resume':
+            config = replace(config, levare_action_grounding=True, levare_action_selection=True)
         hand = hand_plan.resolve(payload.get('hand_plan_policy','auto'), saved=saved, resume=mode=='resume')
         config = replace(config, hand_plan_policy=hand)
         intent = intent_policy.resolve(_choice(payload, 'intent_policy', 'auto', intent_policy.CHOICES),
@@ -243,7 +245,9 @@ def _estimate_model(payload, mode):
         contract = payload.get('training_contract')
         scope = resolve_finetune_scope(_choice(payload, 'finetune_scope', 'auto', FINETUNE_SCOPE_CHOICES),
             contract if isinstance(contract, dict) else {}, resume=mode == 'resume', initialized=mode == 'finetune',
-            intent_policy=intent, previous_intent=config.intent_policy)
+            intent_policy=intent, previous_intent=config.intent_policy, family=family)
+        if scope == 'levare_selection' and not (saved or {}).get('levare_action_grounding'):
+            raise ValueError('仅训练选择器需要已有动作编码的 Levare 检查点')
         backbone = intent_policy.fixed_backbone_options(payload, saved=saved, scope=scope, resume=mode == 'resume')
     if backbone:
         config = replace(config, intent_policy=intent)
@@ -486,7 +490,9 @@ def start_train(handler,payload,*,runtime):
     scope_requested = _choice(payload, 'finetune_scope', 'auto', FINETUNE_SCOPE_CHOICES)
     scope = resolve_finetune_scope(scope_requested, parent_contract, resume=mode == 'resume',
                                    initialized=mode == 'finetune', intent_policy=intent,
-                                   previous_intent=fixed.get('intent_policy', 'off') if parent else 'off')
+                                   previous_intent=fixed.get('intent_policy', 'off') if parent else 'off', family=family)
+    if scope == 'levare_selection' and not (fixed or {}).get('levare_action_grounding'):
+        raise ValueError('仅训练选择器需要已有动作编码的 Levare 检查点')
     if scope == 'intent_only' and hand != (fixed or {}).get('hand_plan_policy','off'):
         raise ValueError('要更改下一组动作预判，请将微调范围设为「全部参数」或「音乐读取连接」')
     backbone = intent_policy.fixed_backbone_options(payload, saved=fixed if parent else None,
@@ -501,7 +507,7 @@ def start_train(handler,payload,*,runtime):
         musical_probability = _float(payload, probability_key, MUSICAL_CONTEXT_PROBABILITY)
     musical_policy, musical_probability = resolve_musical_context(
         musical_context, musical_probability, sequence_policy=sequence_policy,
-        parent_contract=checked.get('training_contract') if parent else None, resume=mode == 'resume')
+        parent_contract=checked.get('training_contract') if parent else None, resume=mode == 'resume', family=family)
     from maichart.composer_v2 import generated_prefix
     saved_prefix = parent_contract.get('generated_prefix_experiment', {}) if mode == 'resume' else {}
     prefix_mode = _choice(payload, 'generated_prefix_mode', saved_prefix.get('mode', 'off'), set(generated_prefix.MODES))

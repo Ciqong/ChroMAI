@@ -12,10 +12,15 @@ import torch
 
 from maichart.composer_v2.model import ComposerV2Config, build_model
 from maichart.composer_v2.stream_data import collate_stream
-from maichart.levare.data import LevareDataset
+from maichart.levare.data import ACTION_ROLES, LevareDataset, _select_changes
+from maichart.levare.sections import acoustic_sections
+from maichart.levare.selection import choose_actions
 
 
 def check(root):
+    from maichart.composer_v2.defaults import resolve_musical_context
+    assert resolve_musical_context('auto', 0., sequence_policy='continuous_events_v1',
+                                   parent_contract={}, resume=True, family='levare_v1') == ('off', 0.)
     sample_rate = 24000
     t = np.arange(4 * sample_rate) / sample_rate
     audio = root / 'sample.wav'
@@ -27,20 +32,29 @@ def check(root):
     manifest = root / 'manifest.json'
     manifest.write_text(json.dumps({'songs': [{'maidata_path': str(chart), 'audio_path': str(audio),
         'difficulties': [{'index': 5, 'level': '13'}]}]}), encoding='utf-8')
-    dataset = LevareDataset(manifest, cache_dir=root/'cache', audio_backend='native', max_tokens=128,
+    dataset = LevareDataset(manifest, cache_dir=root/'cache', audio_backend='native', max_tokens=128, landmark_actions=True,
                             onset_readout_policy='phase_audio_v1')
     song = dataset.songs[0]
     item = dataset.build_stream(song, [], Fraction(0))
     batch = collate_stream([item])
     config = ComposerV2Config(d_model=32, nhead=4, layers=2, dim_feedforward=64,
                               audio_layers=1, song_layers=1, dropout=0., audio_backend='native',
-                              sequence_policy='continuous_events_v1', family='levare_v1',
+                              sequence_policy='continuous_events_v1', family='levare_v1', levare_action_grounding=True,
                               max_tokens=128, condition_policy='radar_style_v1', onset_readout_policy='phase_audio_v1')
     model = build_model(config, dataset.codec).eval()
     # Isolate the intervention from uncertainty in an untrained proposal head.
-    with torch.inference_mode():
+    with torch.no_grad():
         model.levare_operations.bias.reshape(4, 4)[:, 1].add_(4.)
         cache = model.encode_audio(batch)
+        baseline = model.decode(batch, cache, incremental=False)
+        # Probe a single visible instruction at the current cursor, regardless
+        # of which of the randomly initialized acoustic slots ranked first.
+        plan = cache['levare_plan']
+        plan['active'] = torch.zeros_like(plan['active'])
+        plan['active'][:, 0] = True
+        plan['beats'] = plan['beats'].clone()
+        plan['beats'][:, 0] = 0.
+        plan['expires'] = torch.full_like(plan['expires'], float('inf'))
         original = model.decode(batch, cache, incremental=False)
         assert torch.isfinite(original).all()
         keep = model.replace_idea(cache, 0, int(cache['levare_plan']['code'][0, 0]))
@@ -52,12 +66,17 @@ def check(root):
         alternate_audio = dict(batch)
         alternate_audio['levare_music'] = batch['levare_music'].clone()
         alternate_audio['levare_music'][:, batch['levare_music'].size(1)//2:, :32] += 2.
-        future_difference = (model(alternate_audio)['logits'] - original).abs().max().item()
+        future_difference = (model(alternate_audio)['logits'] - baseline).abs().max().item()
         assert future_difference > 1.e-7
         assert torch.isfinite(model.review_draft(song.points, song)['context']).all()
         # Nonzero onset scores expose stale compact indices from the main loss.
         training = collate_stream([dataset[0], dataset[0]])
         edit_audio = model.encode_audio(training)
+        # A validation chart carries teacher labels for scoring. Mutating
+        # every label must leave the real writing distribution identical.
+        altered = dict(training, levare_plan_actions=torch.zeros_like(training['levare_plan_actions']))
+        torch.testing.assert_close(model.decode(altered, model.encode_audio(altered), incremental=False),
+                                   model.decode(training, edit_audio, incremental=False), rtol=0, atol=0)
         edit_audio['onset_scores'] = torch.randn_like(edit_audio['onset_scores'])
         width = training['input_ids'].size(1)
         indices = torch.tensor([next(r * width + p for r, p, _ in training['phase_queries_cpu'] if r == row)
@@ -69,6 +88,62 @@ def check(root):
         assert editor['input_ids'].size(1) < width
         torch.testing.assert_close(model.decode(editor, cache, incremental=False),
                                    full.flatten(0, 1)[indices], rtol=1.e-4, atol=1.e-5)
+    # Chords used to win every temporal bucket, including those containing
+    # the only witnessed sweep or reprise. Preserve all feasible action types.
+    common = [(i, 2, 0, None, i, .7, 8) for i in range(150)]
+    scarce = [(50 + a, subject, op, None, 50 + a, .35, a)
+              for a, (subject, op) in enumerate(ACTION_ROLES[:4], 1)]
+    subset = _select_changes(common + scarce, 32)
+    assert len(subset) == len({entry[:2] for entry in subset}) == 32
+    assert {entry[-1] for entry in subset} == {1, 2, 3, 4, 8}
+    model.train()
+    example = dataset[0]['levare_writer_pair']
+    assert example is not None
+    training['levare_writer_pairs'] = [(0, *example)]
+    output = model(training)
+    assert torch.isfinite(output['levare_writer_pair_loss'])
+    (output['levare_plan_loss'] + output['levare_writer_pair_loss']).backward()
+    for parameter in (model.levare_codes.weight, model.levare_code_scores.weight, model.levare_local_action.weight):
+        assert torch.isfinite(parameter.grad).all() and parameter.grad.abs().sum() > 0
+    sound = np.ones((96, 98))
+    assert not acoustic_sections(sound).any()
+    sound[43:, :48] += 3.
+    assert np.flatnonzero(np.diff(acoustic_sections(sound))).tolist() == [42]
+    roles = torch.tensor(ACTION_ROLES)
+    evidence = torch.zeros(1, 48, 8)
+    codes = torch.zeros(1, 48, 64)
+    ops = torch.zeros(1, 48, 4, 4)
+    mask = torch.ones(1, 48, dtype=torch.bool)
+    assert not (choose_actions(evidence, codes, ops, mask, roles)[0] > .5).any()
+    evidence[:, 5:20, 0] = .8
+    evidence[:, 33, 0] = 1.
+    strength, indices, _, _, logits = choose_actions(evidence, codes, ops, mask, roles)
+    assert indices[strength > .5].tolist() == [33, 5]
+    assert logits.argmax(-1)[strength > .5].tolist() == [1, 1]
+    evidence.zero_()
+    evidence[:, :, 2] = 4.
+    assert not (choose_actions(evidence, codes, ops, mask, roles)[0] > .5).any()
+    from maichart.levare.selection import ActionSelector
+    timeline = dict(levare_music_mask=torch.ones(1, 3, dtype=torch.bool),
+                    levare_music_seconds=torch.tensor([[0., 1., 2.]]), levare_music_beats=torch.tensor([[0., 2., 5.]]))
+    ends = ActionSelector.release_beats(timeline, torch.tensor([[1, 0]]), torch.tensor([[5, 1]]),
+                                      torch.full((1, 3, 2), np.log1p(.5)), torch.tensor([[2., 0.]]),
+                                      torch.zeros(1, 3))
+    assert ends[0,0] == 3.5 and torch.isinf(ends[0,1])
+    from dataclasses import replace
+    selector_model = build_model(replace(config, levare_action_selection=True), dataset.codec)
+    output = selector_model(training)
+    output['levare_selection_loss'].backward()
+    assert selector_model.levare_selector.read[-1].weight.grad.abs().sum() > 0
+    selector_model.eval()
+    with torch.no_grad():
+        plan = selector_model.encode_audio(training)['levare_plan']
+        unrelated = dict(training, input_ids=training['input_ids'].flip(1),
+                         levare_section_target=training['levare_section_target'] + 10,
+                         levare_action_evidence=training['levare_action_evidence'] + 10)
+        other = selector_model.encode_audio(unrelated)['levare_plan']
+        for field in ('section_profile', 'action_evidence','active','code','beats'):
+            torch.testing.assert_close(plan[field], other[field], rtol=0., atol=0.)
     print(json.dumps(dict(plan_intervention_max_logit_delta=difference,
                           future_audio_max_logit_delta=future_difference,
                           events=len(song.points), original_branch_restored=True)))

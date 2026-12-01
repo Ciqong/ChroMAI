@@ -35,7 +35,7 @@ FUTURE_CONFIGURATION_CHOICES = ('auto', 'off', 'ordered_future_v1', 'audio_writi
                                 *GRID_WRITING_POLICIES, FUTURE_CONFIGURATION_POLICY)
 FUTURE_CONFIGURATION_WEIGHT = .05
 FUTURE_CONFIGURATION_TRAIN_VIEW_FRACTION = .25
-FINETUNE_SCOPE_CHOICES = ('auto', 'all', 'music_reading', 'intent_only')
+FINETUNE_SCOPE_CHOICES = ('auto', 'all', 'music_reading', 'intent_only', 'levare_selection')
 
 
 def configuration_view_fraction(policy):
@@ -47,7 +47,7 @@ def configuration_view_fraction(policy):
 
 
 def resolve_musical_context(requested, probability=None, *, sequence_policy,
-                            parent_contract=None, resume=False):
+                            parent_contract=None, resume=False, family='chart_composer_v2'):
     """Resolve the training-only policy before preparing data or caches."""
     if requested not in MUSICAL_CONTEXT_CHOICES:
         raise ValueError('未知的按音乐组织配置策略')
@@ -64,6 +64,12 @@ def resolve_musical_context(requested, probability=None, *, sequence_policy,
         probability = saved_probability if resume else MUSICAL_CONTEXT_PROBABILITY
     if isinstance(probability, bool) or not isinstance(probability, (int, float)) or not 0 <= probability <= 1:
         raise ValueError('音乐独立练习比例须在 0 至 1 之间')
+    if family == 'levare_v1':
+        # Levare uses its integrated planner. Disabled Composer augmentation
+        # is omitted from the saved contract, but its effective CLI value is 0.
+        if resume and (saved_policy != 'off' or policy != saved_policy):
+            raise ValueError('Levare 断点续训需要沿用已关闭的音乐独立练习策略')
+        return 'off', 0.
     if resume and (policy != saved_policy or probability != saved_probability):
         raise ValueError('更改按音乐组织配置或音乐独立练习比例需要使用新目录微调')
     if policy != 'off' and not continuous:
@@ -105,7 +111,7 @@ def resolve_auxiliary_policy(requested, value, *, feature, choices, default,
 
 
 def resolve_finetune_scope(requested, parent_contract, *, resume, initialized,
-                           intent_policy='off', previous_intent='off'):
+                           intent_policy='off', previous_intent='off', family='chart_composer_v2'):
     if requested not in FINETUNE_SCOPE_CHOICES:
         raise ValueError('Unknown fine-tuning scope')
     saved = parent_contract.get('finetune_scope', 'all')
@@ -115,6 +121,8 @@ def resolve_finetune_scope(requested, parent_contract, *, resume, initialized,
         scope = 'intent_only'
     if scope not in FINETUNE_SCOPE_CHOICES[1:]:
         raise ValueError('Unknown saved fine-tuning scope')
+    if scope == 'levare_selection' and (family != 'levare_v1' or not (initialized or resume)):
+        raise ValueError('仅训练构思选择需要从 Levare 检查点微调或续训')
     if resume and scope != saved:
         raise ValueError('Changing fine-tuning scope requires --init-checkpoint in a new directory')
     if scope == 'music_reading' and not (initialized or resume):

@@ -87,7 +87,7 @@ def parser():
     result.add_argument('--future-configuration-weight', type=float,
                         help=f'Weight of the ordered future chart objective (default {FUTURE_CONFIGURATION_WEIGHT})')
     result.add_argument('--finetune-scope', choices=FINETUNE_SCOPE_CHOICES, default='auto',
-                        help='Train all parameters, only music-reading parameters, or only the experimental intent module')
+                        help='Choose all parameters, music-reading connections, the Composer v2 intent module, or the grounded Levare section selector')
     result.add_argument('--hand-plan-policy',choices=hand_plan.CHOICES,default='auto',
                         help='手顺预判：每组落笔前预测动作与衔接。自动沿用检查点，新模型关闭。')
     result.add_argument('--hand-label-limit',type=int,help='手顺弱标注训练谱面上限，默认 128，0 为全量；续训继承')
@@ -148,8 +148,10 @@ def configure_trainable_parameters(model, scope):
                                        'spatial_history', 'intent','hand_plan','hand_memory')
         if getattr(getattr(model, 'config', None), 'family', None) == 'levare_v1':
             music_projection |= path[0].startswith('levare_')
-        trainable = (path[0] == 'intent' if scope == 'intent_only'
-                     else scope == 'all' or decoder_reading or music_projection)
+        if scope in ('intent_only', 'levare_selection'):
+            trainable = path[0] == ('intent' if scope == 'intent_only' else 'levare_selector')
+        else:
+            trainable = scope == 'all' or decoder_reading or music_projection
         parameter.requires_grad_(trainable)
         if trainable:
             trainable_names.append(name)
@@ -671,7 +673,7 @@ def _train(args):
         raise ValueError('断点续训需要沿用保存时的生成前文模式与样本文件')
     args.musical_context_policy, args.musical_context_probability = resolve_musical_context(
         getattr(args, 'musical_context', 'auto'), getattr(args, 'musical_context_probability', None),
-        sequence_policy=args.sequence_policy, parent_contract=parent_contract, resume=bool(args.resume))
+        sequence_policy=args.sequence_policy, parent_contract=parent_contract, resume=bool(args.resume), family=family)
     parent_model = (parent.get('model_config') or parent.get('config')) if parent else {}
     args.musical_relation_policy, args.musical_relation_fraction = resolve_auxiliary_policy(
         getattr(args, 'musical_relation_policy', 'auto'), getattr(args, 'musical_relation_fraction', None),
@@ -693,9 +695,11 @@ def _train(args):
     previous_intent = parent_model.get('intent_policy', 'off')
     args.finetune_scope = resolve_finetune_scope(
         getattr(args, 'finetune_scope', 'auto'), parent_contract, resume=bool(args.resume),
-        initialized=bool(args.init_checkpoint), intent_policy=args.intent_policy, previous_intent=previous_intent)
+        initialized=bool(args.init_checkpoint), intent_policy=args.intent_policy, previous_intent=previous_intent, family=family)
     if hand_migration and args.finetune_scope=='intent_only':
         raise ValueError('启用手顺预判请选择全参数或音乐读取连接微调')
+    if args.finetune_scope == 'levare_selection' and not parent_model.get('levare_action_grounding'):
+        raise ValueError('仅训练选择器需要已有动作编码的 Levare 检查点；更早的版本可使用全参数微调。')
     backbone = intent_policy.fixed_backbone_options(vars(args), saved=parent_model,
                                                    scope=args.finetune_scope, resume=bool(args.resume))
     if backbone:
@@ -729,8 +733,6 @@ def _train(args):
         saved=parent_contract.get('timing_recovery','off'),resume=bool(args.resume))
     if family == 'levare_v1':
         recovery_policy = 'off'
-        args.musical_context_policy = 'off'
-        args.musical_context_probability = 0.
     if (args.init_checkpoint and recovery_policy!=parent_contract.get('timing_recovery','off')
             and (directory==source_directory or any(path.exists() for path in artifacts))):
         raise ValueError('更换前文纠错策略请使用新的微调输出目录')
@@ -849,9 +851,21 @@ def _train(args):
         raise ValueError('Changing local audio sharing requires init-checkpoint in a new directory')
     config=ComposerV2Config.from_dict({key:getattr(args,key) for key in ("d_model","layers","nhead","dim_feedforward","dropout","window_beats","history_beats","future_beats","ticks_per_beat","max_tokens","audio_backend","mert_model","condition_policy","sequence_policy","refresh_events","onset_readout_policy","structure_policy","intensity_policy","audio_layers","song_layers","music_context_policy","local_audio_block_beats","attention_normalization","future_configuration_policy","future_configuration_weight","spatial_policy","intent_policy","hand_plan_policy")})
     if family == 'levare_v1':
-        config = ComposerV2Config.from_dict(dict(config.to_dict(), family=family))
+        selection = not args.resume or parent_model.get('levare_action_selection', False)
+        config = ComposerV2Config.from_dict(dict(config.to_dict(), family=family, levare_action_grounding=True,
+                                                 levare_action_selection=selection))
     parent_config = ComposerV2Config.from_dict(parent.get('model_config') or parent.get('config')).to_dict() if parent else None
     comparable_config = dict(config.to_dict())
+    selector_migration = bool(parent and config.levare_action_selection and not parent_config.get('levare_action_selection'))
+    if selector_migration:
+        comparable_config.pop('levare_action_selection')
+    if args.finetune_scope == 'levare_selection' and comparable_config != parent_config:
+        raise ValueError('仅训练分段构思选择时需要沿用父检查点的写谱结构')
+    grounding_migration = bool(parent and family == 'levare_v1' and not parent_config.get('levare_action_grounding'))
+    if grounding_migration:
+        if not args.init_checkpoint:
+            raise ValueError('Levare 构思监督已更新，请用微调从旧检查点载入，并选择新的输出目录。')
+        comparable_config.pop('levare_action_grounding')
     if migration: comparable_config['condition_policy'] = parent_policy
     if onset_migration: comparable_config['onset_readout_policy'] = parent_config['onset_readout_policy']
     if structure_migration: comparable_config['structure_policy'] = parent_config['structure_policy']
@@ -903,6 +917,8 @@ def _train(args):
             options['spatial_policy'] = args.spatial_policy
         if args.intent_policy != 'off':
             options['intent_policy'] = args.intent_policy
+    if config.levare_action_selection:
+        options['landmark_actions'] = True
     train_options=dict(options)
     feedback = getattr(args, 'levare_preferences', None)
     if family == 'levare_v1':
@@ -942,7 +958,7 @@ def _train(args):
         if prefix_bank is not None:
             generated_prefix.install(dataset, prefix_bank, args.generated_prefix_mode)
         vocabulary_changed = codec is not None and dataset.codec is not codec
-        if vocabulary_changed and dataset.codec.vocab_size != codec.vocab_size and args.finetune_scope == 'intent_only':
+        if vocabulary_changed and dataset.codec.vocab_size != codec.vocab_size and args.finetune_scope in ('intent_only','levare_selection'):
             raise ValueError('当前素材新增了检查点未学习的词项。请选择全参数微调以学习新词项，或使用原词表覆盖的素材。')
         if vocabulary_changed and (directory == source_directory or any(path.exists() for path in artifacts)):
             raise ValueError('Vocabulary expansion requires a new checkpoint directory; retain the parent')
@@ -1055,7 +1071,12 @@ def _train(args):
         contract['hand_plan_policy'] = args.hand_plan_policy
     if family == 'levare_v1':
         from maichart.levare.data import EVIDENCE_VERSION, SUPERVISION_VERSION
-        contract['levare'] = dict(architecture=1, audio_evidence=EVIDENCE_VERSION, supervision=SUPERVISION_VERSION)
+        contract['levare'] = dict(architecture=2, audio_evidence=EVIDENCE_VERSION, supervision=SUPERVISION_VERSION,
+                                  writer_comparison='paired_action_odds_v1')
+        if config.levare_action_selection:
+            from maichart.levare.data import SELECTION_VERSION
+            contract['levare']['selection'] = SELECTION_VERSION
+            contract['levare']['section_execution'] = 'relative_profile_supported_draw_v1'
         if dataset.preference_identity is not None:
             contract['levare']['preference_identity'] = dataset.preference_identity
     if hand_cache_contract:
@@ -1095,8 +1116,12 @@ def _train(args):
         parent_state = parent['model_state_dict']
         if vocabulary_changed:
             parent_state = _extend_vocabulary_state(model, parent_state, parent_vocab_size)
-        if migration or onset_migration or structure_migration or curve_migration or music_migration or depth_migration or future_migration or spatial_migration or intent_migration or hand_migration:
+        if selector_migration or grounding_migration or migration or onset_migration or structure_migration or curve_migration or music_migration or depth_migration or future_migration or spatial_migration or intent_migration or hand_migration:
             expected_missing = {'condition_missing.weight'} if migration else set()
+            if grounding_migration:
+                expected_missing.add('levare_local_action.weight')
+            if selector_migration:
+                expected_missing.update('levare_selector.' + key for key in model.levare_selector.state_dict())
             if music_migration:
                 expected_missing.update(k for k in model.state_dict() if k not in parent_state and
                     (k=='song_detail.weight' or k.endswith('.relative_beat') or k.startswith(('paired_music.','entry_preview.'))))
@@ -1203,7 +1228,8 @@ def _train(args):
     epoch_mass=float(state.get("epoch_weight_sum",0.))
     running_mass=0.
     running_relation_mass=0.
-    levare_names = ('levare_audio_loss', 'levare_plan_loss', 'levare_editor_loss', 'levare_preference_loss')
+    levare_names = ('levare_audio_loss', 'levare_plan_loss', 'levare_editor_loss', 'levare_preference_loss',
+                    'levare_writer_pair_loss', 'levare_selection_loss')
     levare_totals = torch.zeros((2, len(levare_names)), device=device) if family == 'levare_v1' else None
     levare_pending = torch.zeros_like(levare_totals) if levare_totals is not None else None
     pending_human = False
@@ -1347,7 +1373,7 @@ def _train(args):
                     if name in metrics:
                         levare_pending[0, i] += metrics[name].detach()
                         levare_pending[1, i] += 1
-                pending_human |= 'levare_preference_loss' in metrics
+                pending_human |= 'levare_preference_loss' in metrics and args.finetune_scope != 'levare_selection'
             group_metrics[:7]+=torch.stack((metrics['token_loss']*mass,
                 metrics["time_loss"]*max(1.,time_mass),metrics["component_loss"]*max(1.,component_mass),metrics["phase_loss"]*max(1.,phase_mass),
                 metrics['curve_loss']*mass,loss.detach()*budget,metrics['future_configuration_loss']*mass))

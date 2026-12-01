@@ -108,6 +108,24 @@ def inspect_payload(payload):
             or isinstance(training, dict) and saved_training.get('intent_policy', 'off') != intent):
         errors.append('编排构思设置与模型或训练合同不一致')
     weights = payload.get('model_state_dict')
+    if isinstance(weights, dict) and family == 'levare_v1':
+        grounded = model_fields.get('levare_action_grounding', False)
+        selection = model_fields.get('levare_action_selection', False)
+        if (type(selection) is not bool or selection and not grounded or
+                selection != any(k.startswith('levare_selector.') for k in weights)):
+            errors.append('Levare 分段构思选择器与检查点配置不符')
+        if selection is True:
+            from maichart.levare.selection import ActionSelector
+            with torch.device('meta'):
+                expected = ActionSelector().state_dict()
+            supplied = {k.removeprefix('levare_selector.'): v for k,v in weights.items() if k.startswith('levare_selector.')}
+            if (expected.keys() != supplied.keys() or any(not isinstance(supplied[k], torch.Tensor)
+                    or expected[k].shape != supplied[k].shape for k in expected)):
+                errors.append('Levare 分段构思权重缺失或尺寸不符')
+        local = weights.get('levare_local_action.weight')
+        if (type(grounded) is not bool or grounded != (local is not None) or
+                grounded and (not isinstance(local, torch.Tensor) or tuple(local.shape) != (32, model_fields.get('d_model')))):
+            errors.append('Levare 局部动作编码权重与构思配置不符')
     plan=model_fields.get('hand_plan_policy','off')
     if (plan not in hand_plan.CHOICES[1:] or (plan!='off' and not continuous) or
             isinstance(training,dict) and saved_training.get('hand_plan_policy','off')!=plan):
@@ -174,7 +192,8 @@ def inspect_payload(payload):
             != future_train_view_fraction):
         errors.append('Ordered future training contract does not match model configuration')
     if (scope not in FINETUNE_SCOPE_CHOICES[1:] or (scope == 'music_reading' and not continuous)
-            or (scope == 'intent_only' and intent == 'off')):
+            or (scope == 'intent_only' and intent == 'off')
+            or (scope == 'levare_selection' and not model_fields.get('levare_action_selection'))):
         errors.append('Invalid Composer v2 fine-tuning scope')
     if isinstance(config,dict):
         if config.get('attention_normalization', 'off') not in ('off', 'qk_rms_v1'):

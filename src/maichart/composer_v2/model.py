@@ -42,7 +42,13 @@ class ComposerV2Config:
     intent_policy: str = 'off'
     hand_plan_policy: str = 'off'
     family: str = 'chart_composer_v2'
+    levare_action_grounding: bool = False
+    levare_action_selection: bool = False
     def __post_init__(self):
+        if type(self.levare_action_selection) is not bool or self.levare_action_selection and not self.levare_action_grounding:
+            raise ValueError('Acoustic action selection requires grounded Levare actions')
+        if type(self.levare_action_grounding) is not bool or self.levare_action_grounding and self.family != 'levare_v1':
+            raise ValueError('Action grounding requires Levare')
         if self.family not in ('chart_composer_v2','levare_v1') or self.family == 'levare_v1' and self.sequence_policy != 'continuous_events_v1':
             raise ValueError('Invalid model family or sequence policy')
         from .hand_plan import CHOICES as HAND_PLANS
@@ -97,6 +103,10 @@ class ComposerV2Config:
         value = asdict(self)
         if self.family == 'chart_composer_v2':
             value.pop('family')
+        if not self.levare_action_grounding:
+            value.pop('levare_action_grounding')
+        if not self.levare_action_selection:
+            value.pop('levare_action_selection')
         return value
     @classmethod
     def from_dict(cls,value):return cls(**{'condition_policy':'level_only_v1','sequence_policy':'window_v1','audio_layers':2,

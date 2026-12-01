@@ -1171,7 +1171,7 @@ function composerV2TrainingView(task) {
         : runtime.future_configuration_policy==='ordered_future_v1'
         ? `旧版配置预判 · 学习权重 ${show(n(runtime,'future_configuration_weight'))}`
         : runtime.future_configuration_policy==='off' ? '关闭' : '未记录'],
-      ['微调范围',({all:'全部参数',music_reading:'音乐读取连接',intent_only:'仅编排构思'})[runtime.finetune_scope ?? settings.finetune_scope]||'未记录'],
+      ['微调范围',({all:'全部参数',music_reading:'音乐读取连接',intent_only:'仅编排构思',levare_selection:'仅分段构思选择'})[runtime.finetune_scope ?? settings.finetune_scope]||'未记录'],
       ['音频特征',runtime.audio_backend||'未记录']]],
     ['吞吐与计时（本次运行累计）',[
       ['token / 秒',show(n(metrics,'tokens_per_sec'),1)],['片段 / 秒',show(n(metrics,'samples_per_sec'),1)],
@@ -4500,6 +4500,11 @@ function updateTrainingControls() {
   const scope=element('#v2TrainFinetuneScope');
   if (scope) {
     scope.disabled = currentTrainingMode() !== 'finetune';
+    const selectorOnly = scope.querySelector('option[value="levare_selection"]');
+    if (selectorOnly) {
+      selectorOnly.hidden = currentModelFamily() !== 'levare_v1';
+      if (selectorOnly.hidden && scope.value === 'levare_selection') scope.value = 'auto';
+    }
     const intentOnly = scope.querySelector('option[value="intent_only"]');
     if (intentOnly) {
       intentOnly.disabled = currentModelFamily() === "levare_v1";

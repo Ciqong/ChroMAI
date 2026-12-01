@@ -1,5 +1,5 @@
 """Seconds-addressed evidence and sparse chart-derived Levare supervision."""
-from collections import OrderedDict
+from collections import Counter, OrderedDict, defaultdict
 from bisect import bisect_left, bisect_right
 
 import numpy as np
@@ -9,19 +9,69 @@ from torch.nn.utils.rnn import pad_sequence
 from maichart.composer_v2.data import _beats_at_seconds
 from maichart.composer_v2.hand_timeline import describe
 from maichart.legacy_hands import LINK_SECONDS
-from maichart.composer_v2.motion_writing import event_rows
+from maichart.composer_v2.motion_writing import contact, event_rows
 from maichart.composer_v2.stream_data import StreamDataset, _SELECT_REFERENCE
 from maichart.composer_v2.quality_data import stream_region_weight_fn
+from .sections import PROFILE, acoustic_sections
 
 
 EVIDENCE_VERSION = 'levare_audio_evidence_v2'
-SUPERVISION_VERSION = 'levare_sparse_event_teacher_v1'
+SUPERVISION_VERSION = 'levare_action_teacher_v2'
+SELECTION_VERSION = 'levare_section_action_spans_v1'
 MUSIC_DIM = 112
 RELATION_DIM = 8
 MAX_CHANGES = 32
 MAX_CANDIDATES = 384
 ESTABLISH, CHANGE, RELEASE = range(3)
 MUSIC, MOVEMENT, INDEPENDENCE, OPEN = range(4)
+# A small grounded vocabulary within the existing 64-entry learned codebook.
+# Zero remains free; the other entries remain available for unlabelled ideas.
+SWEEP, TURN, LIFT, REPRISE, HOLD, SLIDE, TOUCH, CHORD = range(1, 9)
+ACTION_ROLES = ((MOVEMENT, ESTABLISH), (MOVEMENT, CHANGE), (INDEPENDENCE, RELEASE),
+                (MUSIC, ESTABLISH), *((INDEPENDENCE, ESTABLISH),) * 4)
+
+
+def _action(subject, operation, relation):
+    if subject == MUSIC:
+        return REPRISE
+    if subject == MOVEMENT:
+        return TURN if operation == CHANGE else SWEEP
+    if operation == RELEASE:
+        return LIFT
+    for feature, action in ((1, SLIDE), (0, HOLD), (2, TOUCH)):
+        if relation[feature]:
+            return action
+    return CHORD
+
+
+def _select_changes(proposals, limit):
+    # The planner has one operation per acoustic landmark and subject. Keep
+    # rarer actions in collisions, then distribute slots across the song
+    # within each action. A dense row of chords cannot erase a lone reprise.
+    by_address = defaultdict(dict)
+    for entry in proposals:
+        options = by_address[entry[:2]]
+        action = entry[-1]
+        if action not in options or entry[5] > options[action][5]:
+            options[action] = entry
+    support = Counter(action for options in by_address.values() for action in options)
+    groups = defaultdict(list)
+    for address, options in sorted(by_address.items()):
+        action = min(options, key=lambda a: (support[a], -options[a][5], a))
+        groups[action].append(options[action])
+    quotas = Counter()
+    for _ in range(min(limit, len(by_address))):
+        eligible = [a for a in groups if quotas[a] < len(groups[a])]
+        action = min(eligible, key=lambda a: (quotas[a] / len(groups[a])**.5, len(groups[a]), a))
+        quotas[action] += 1
+    selected = []
+    for action, count in quotas.items():
+        group = groups[action]
+        for chunk in np.array_split(np.arange(len(group)), count):
+            mid = (chunk[0] + chunk[-1]) / 2
+            i = max(chunk, key=lambda i: (group[i][5], -abs(i - mid)))
+            selected.append(group[i])
+    return sorted(selected, key=lambda entry: entry[:2])
 
 
 def _nearest(sorted_values, queries):
@@ -132,6 +182,7 @@ def audio_evidence(song, cache_dir=None):
         differences,
     ))
     return {
+        'levare_music_section': torch.from_numpy(acoustic_sections(frame_mel)),
         'levare_music': torch.from_numpy(np.column_stack((frame_mel, auxiliary)).astype(np.float32)),
         'levare_music_semantic': torch.from_numpy(np.asarray(semantic, dtype=np.float32)),
         'levare_music_semantic_mask': torch.from_numpy(np.asarray(semantic_valid, dtype=bool)),
@@ -154,17 +205,62 @@ def _quality_curve(song, seconds):
     return values * float(quality.get('weight', 1.))
 
 
-def teacher_plan(song, evidence):
+def _writer_pair(item, song, codec, begin, end, rotation):
+    """A witnessed decision for a same-prefix comparison of two intentions."""
+    if song.learning_role == 'mechanics' or begin >= end:
+        return None
+    first = max(0, begin - 2)
+    points = song.points[first:end]
+    beats = [float(p.beat) for p in points]
+    times = song.clock.at_floats(beats)
+    approved = _quality_curve(song, times) > 0
+    keys = [contact(p.note_text)[1] for p in points]
+    motions = {}
+    for i in range(max(2, begin - first), len(points)):
+        a, b, c = keys[i-2:i+1]
+        if not (a and b and c and approved[i-2:i+1].all() and max(np.diff(times[i-2:i+1])) <= LINK_SECONDS):
+            continue
+        step = (b - a) % 8
+        if step not in (1, 7):
+            continue
+        forward = (b - 1 + step) % 8 + 1
+        if c in (forward, a) and all(f'P:{pad}' in codec.ids for pad in (a, c, forward)):
+            motions[np.float32(beats[i])] = (codec.ids[f'P:{c}'], codec.ids[f'P:{forward}'], codec.ids[f'P:{a}'])
+    labels = item['labels'].numpy()
+    valid = item['token_weights'].numpy() > 0
+    clocks = item['token_beats'].numpy()
+    input_ids = item['input_ids'].numpy()
+    motion, kinds = [], []
+    hold, slide = codec.ids.get('N:hold'), codec.ids.get('N:slide')
+    for pos in np.flatnonzero(valid & (input_ids == codec.ids.get('N:tap', -1))):
+        pair = motions.get(clocks[pos])
+        if pair and labels[pos] == pair[0]:
+            motion.append((int(pos), SWEEP, TURN, pair[1], pair[2]))
+    if hold is not None and slide is not None:
+        kinds = [(int(pos), HOLD, SLIDE, hold, slide) for pos in np.flatnonzero(valid & np.isin(labels, (hold, slide)))]
+    choices = (motion if rotation % 2 else kinds) or motion or kinds
+    return choices[(rotation // 2) % len(choices)] if choices else None
+
+
+def teacher_plan(song, evidence, *, landmark_actions=False):
     """Sparse physical/contact transitions as weak, explicitly weighted demonstrations."""
     fields = {
         'levare_plan_positions': torch.empty(0, dtype=torch.long),
         'levare_plan_objects': torch.empty(0, dtype=torch.long),
         'levare_plan_ops': torch.empty(0, dtype=torch.long),
+        'levare_plan_actions': torch.empty(0, dtype=torch.long),
         'levare_plan_relation': torch.empty((0, RELATION_DIM), dtype=torch.float32),
         'levare_plan_seconds': torch.empty(0),
         'levare_plan_weights': torch.empty(0),
         'levare_plan_mask': torch.empty(0, dtype=torch.bool),
     }
+    if landmark_actions:
+        stamps = evidence['levare_music_seconds'].numpy()
+        fields['levare_action_evidence'] = torch.zeros((len(stamps), len(ACTION_ROLES)))
+        fields['levare_action_observed'] = torch.zeros(len(stamps), dtype=torch.bool)
+        fields['levare_sustain_logtime'] = torch.full((len(stamps), 2), -1.)
+        fields['levare_section_target'] = torch.zeros((len(stamps), len(PROFILE)))
+        fields['levare_section_observed'] = torch.zeros(len(stamps), dtype=torch.bool)
     if getattr(song, 'learning_role', 'full') == 'mechanics' or not song.points:
         return fields
     seconds = song.clock.at_floats([float(point.beat) for point in song.points])
@@ -174,32 +270,68 @@ def teacher_plan(song, evidence):
     repeat_matches = evidence['levare_music_repeat'].numpy()
     repeat_scores = evidence['levare_music_repeat_score'].numpy()
     nearest_candidates = _nearest(candidates, seconds)
+    if landmark_actions:
+        observable = ((candidates >= seconds[0]) & (candidates <= seconds[-1])
+                      & (_quality_curve(song, candidates) > 0))
+        fields['levare_action_observed'] = torch.from_numpy(observable)
     proposals = []
 
-    def propose(second, source, subject, operation, relation, reliability):
+    def propose(second, subject, operation, relation, reliability):
         if not (0 <= second <= song.audio.duration_sec) or reliability <= 0.:
             return
         idx = int(_nearest(candidates, np.asarray(second)))
-        proposals.append((idx, subject, operation, relation, float(second), float(reliability), source))
+        proposals.append((idx, subject, operation, relation, float(second), float(reliability),
+                          _action(subject, operation, relation)))
 
     spans = []
+    keys = np.asarray([contact(p.note_text)[1] for p in song.points])
+    steps = np.diff(keys, prepend=0) % 8
+    neighbours = ((keys > 0) & (np.roll(keys, 1) > 0) & np.isin(steps, (1, 7))
+                  & (np.diff(seconds, prepend=seconds[0]) <= LINK_SECONDS) & (approved > 0)
+                  & np.roll(approved > 0, 1))
+    neighbours[0] = False
+    sweeping = neighbours & np.roll(neighbours, 1) & (steps == np.roll(steps, 1))
+    if landmark_actions:
+        ids = evidence['levare_music_section'].numpy()
+        starts = candidates[np.r_[True, np.diff(ids) != 0]]
+        # Integrate approved recording time, including internal rests. Avoid
+        # inventing rests before the first event or after the last event.
+        cuts = [*starts, seconds[0], seconds[-1], float(song.audio.duration_sec)]
+        for region in (song.quality or {}).get('regions', ()):
+            cuts.extend((region['start_sec'], region['end_sec']))
+        cuts = np.unique(np.clip(cuts, seconds[0], seconds[-1]))
+        mid = .5 * (cuts[1:] + cuts[:-1])
+        def sections_at(times):
+            return np.maximum(0, np.searchsorted(starts, times, side='right') - 1)
+        exposure = np.bincount(sections_at(mid), weights=np.diff(cuts) * (_quality_curve(song, mid) > 0),
+                               minlength=len(starts))
+        counts = np.zeros((len(starts), len(PROFILE)))
+        linked = np.diff(seconds, prepend=seconds[0]) <= LINK_SECONDS
+        turn = observed[:, 10].astype(bool) & valid[:, 10].astype(bool) & linked & np.roll(linked, 1)
+        sweep_start = np.zeros(len(seconds), dtype=bool)
+        sweep_start[:-2] = (sweeping & ~np.roll(sweeping, 1))[2:]
+        events = np.column_stack((np.ones(len(seconds)), np.maximum(observed[:, 1], observed[:, 2]),
+                                  observed[:, 5], sweep_start, turn))
+        np.add.at(counts, sections_at(seconds), events * (approved > 0)[:, None])
+        profile = np.log1p(counts / np.maximum(exposure[:, None], 1e-6))
+        fields['levare_section_target'] = torch.from_numpy(profile[ids].astype(np.float32))
+        fields['levare_section_observed'] = torch.from_numpy(exposure[ids] > 0)
     for index, (point, second) in enumerate(zip(song.points, seconds)):
         _, durations = describe(point.note_text, song.clock.bpm(point.beat))
-        for _, trace, end in durations:
-            spans.append((second, second + trace, second + end, index))
+        for pad, _, duration in durations:
+            spans.append((index, duration, pad == 0))
         if approved[index] <= 0.:
             continue
         row = observed[index]
         relation = np.asarray((row[1], row[2], max(row[3], row[4]), row[5], row[6],
                                row[7], row[9], row[10]), dtype=np.float32)
         if np.any(relation[:4]):
-            propose(second, index, INDEPENDENCE, ESTABLISH, relation, approved[index] * .7)
+            propose(second, INDEPENDENCE, ESTABLISH, relation, approved[index] * .7)
         linked = index >= 2 and np.max(np.diff(seconds[index - 2:index + 1])) <= LINK_SECONDS
-        if linked and valid[index, 9] and row[9] and not (valid[index - 1, 9] and observed[index - 1, 9]):
-            propose(seconds[index - 2], index - 2, MOVEMENT, ESTABLISH, relation,
-                    min(approved[index - 2:index + 1]) * .5)
+        if sweeping[index] and not sweeping[index - 1]:
+            propose(seconds[index - 2], MOVEMENT, ESTABLISH, relation, min(approved[index - 2:index + 1]) * .5)
         if linked and row[10] and valid[index, 10]:
-            propose(second, index, MOVEMENT, CHANGE, relation, min(approved[index - 2:index + 1]) * .5)
+            propose(second, MOVEMENT, CHANGE, relation, min(approved[index - 2:index + 1]) * .5)
         candidate = nearest_candidates[index]
         if linked and repeat_scores[candidate] > .93 and np.any(relation[5:]):
             match_seconds = candidates[repeat_matches[candidate]]
@@ -207,40 +339,41 @@ def teacher_plan(song, evidence):
             if match >= 2 and match < index and abs(seconds[match] - match_seconds) <= .12:
                 other_rows = observed[match, [7, 9, 10]]
                 if np.array_equal(other_rows, relation[5:]):
-                    propose(second, index, MUSIC, ESTABLISH, relation,
+                    propose(second, MUSIC, ESTABLISH, relation,
                             min(approved[index - 2:index + 1].min(),
                                 approved[match - 2:match + 1].min()) * .35)
     if spans:
-        starts, _, tails, _ = zip(*spans)
-        latest_tails = np.maximum.accumulate(tails)
-    for _, _, end, source in spans:
-        preceding = bisect_right(starts, end) - 1
-        if preceding >= 0 and latest_tails[preceding] > end + 1.e-8:
-            continue
-        quality = _quality_curve(song, np.asarray([end]))[0]
-        propose(end, source, INDEPENDENCE, RELEASE, np.zeros(RELATION_DIM, dtype=np.float32),
-                min(approved[source], quality) * .65)
+        sources, durations, slides = map(np.asarray, zip(*spans))
+        starts = seconds[sources]
+        ends = starts + durations
+        reliability = np.minimum(approved[sources], _quality_curve(song, ends))
+        if landmark_actions:
+            keep = reliability > 0
+            addresses = (nearest_candidates[sources[keep]], slides[keep].astype(np.intp))
+            np.maximum.at(fields['levare_sustain_logtime'].numpy(), addresses, np.log1p(durations[keep]))
+        # A release ends the occupation only if no overlapping hold or
+        # slide extends beyond it. Starts are already in chart order.
+        preceding = np.searchsorted(starts, ends, side='right') - 1
+        releases = np.maximum.accumulate(ends)[preceding] <= ends + 1.e-8
+        empty_relation = np.zeros(RELATION_DIM, dtype=np.float32)
+        for end, weight in zip(ends[releases], reliability[releases]):
+            propose(end, INDEPENDENCE, RELEASE, empty_relation, weight * .65)
 
     if not proposals:
         return fields
-    # One proposal per candidate/object. Sort by strength before taking a fixed
-    # capacity budget; evenly spread equivalent demonstrations over the song.
-    selected = {}
-    for entry in proposals:
-        key = entry[:2]
-        previous = selected.get(key)
-        if previous is None or entry[5] > previous[5]:
-            selected[key] = entry
-    ordered = sorted(selected.values(), key=lambda entry: entry[:2])
-    if len(ordered) > MAX_CHANGES:
-        groups = np.array_split(np.arange(len(ordered)), MAX_CHANGES)
-        ordered = [ordered[max(group, key=lambda index: (ordered[index][5], -abs(index - group.mean())))]
-                   for group in groups]
-    positions, objects, ops, relations, stamps, weights, source = zip(*ordered)
-    return {
+    if landmark_actions:
+        # Different actions at a single acoustic address are simultaneously
+        # valid. Keep the full observations before any teaching-example cap.
+        dense = fields['levare_action_evidence'].numpy()
+        for position, _, _, _, _, weight, action in proposals:
+            dense[position, action - 1] = max(dense[position, action - 1], weight)
+    ordered = _select_changes(proposals, MAX_CHANGES)
+    positions, objects, ops, relations, stamps, weights, actions = zip(*ordered)
+    return {**fields,
         'levare_plan_positions': torch.tensor(positions),
         'levare_plan_objects': torch.tensor(objects),
         'levare_plan_ops': torch.tensor(ops),
+        'levare_plan_actions': torch.tensor(actions),
         'levare_plan_relation': torch.from_numpy(np.stack(relations)),
         'levare_plan_seconds': torch.tensor(stamps, dtype=torch.float32),
         'levare_plan_weights': torch.tensor(weights, dtype=torch.float32),
@@ -271,7 +404,8 @@ class LevareDataset(StreamDataset):
         commit = min(stop, Fraction(str(float(grid[first]))))
         return stop, commit
 
-    def __init__(self, *args, preference_file=None, **kwargs):
+    def __init__(self, *args, preference_file=None, landmark_actions=False, **kwargs):
+        self.landmark_actions = landmark_actions
         for policy in ('intent_policy', 'timing_recovery_policy', 'musical_context_policy'):
             kwargs[policy] = 'off'
         kwargs['reference_augmentation'] = False
@@ -414,21 +548,36 @@ class LevareDataset(StreamDataset):
             identity = (EVIDENCE_VERSION, song.chart_sha256, song.difficulty, song.audio.identity,
                         song.quality, song.learning_role) if song.chart_sha256 else None
             def build():
-                return {k: v.numpy() for k, v in teacher_plan(song, output).items()}
+                return {k: v.numpy() for k, v in teacher_plan(song, output, landmark_actions=self.landmark_actions).items()}
             def valid(data):
                 idx = data['levare_plan_positions']
+                if self.landmark_actions:
+                    n = len(output['levare_music'])
+                    dense = data['levare_action_evidence']
+                    if (dense.shape != (n, len(ACTION_ROLES)) or not np.isfinite(dense).all() or (dense < 0).any()
+                            or data['levare_action_observed'].shape != (n,) or data['levare_action_observed'].dtype != np.bool_
+                            or data['levare_section_target'].shape != (n, len(PROFILE)) or
+                            not np.isfinite(data['levare_section_target']).all() or data['levare_section_observed'].shape != (n,)
+                            or data['levare_sustain_logtime'].shape != (n, 2) or not np.isfinite(data['levare_sustain_logtime']).all()):
+                        return False
                 return (idx.ndim == 1 and len(idx) <= MAX_CHANGES and idx.dtype.kind in 'iu' and
                         (not len(idx) or (idx.min() >= 0 and idx.max() < len(output['levare_music'])))
                         and data['levare_plan_relation'].shape == (len(idx), RELATION_DIM)
                         and all(data['levare_plan_' + k].shape == idx.shape for k in
-                                ('objects', 'ops', 'seconds', 'weights', 'mask')))
-            values = read_or_build(self.cache_dir, SUPERVISION_VERSION, identity, build, valid)
+                                ('objects', 'ops', 'actions', 'seconds', 'weights', 'mask'))
+                        and np.all((data['levare_plan_actions'] >= SWEEP) & (data['levare_plan_actions'] <= CHORD)))
+            version = SELECTION_VERSION if self.landmark_actions else SUPERVISION_VERSION
+            values = read_or_build(self.cache_dir, version, identity, build, valid)
             self._teacher_cache[song_index] = {k: torch.from_numpy(v) for k, v in values.items()}
         self._teacher_cache.move_to_end(song_index)
         if len(self._teacher_cache) > 32:
             self._teacher_cache.popitem(last=False)
         output.update(self._teacher_cache[song_index])
         output['levare_plan_owner'] = self._plan_owners[song_index] == index
+        rotation = index + self.training_epoch
+        output['levare_pair_exercise'] = rotation % 4 == 1
+        output['levare_writer_pair'] = _writer_pair(output, self.songs[song_index], self.codec,
+                                                   self.windows[index][1], self.ranges[index], rotation)
         if output['levare_plan_owner'] and song_index in self._preferences:
             from .preferences import writer_batches
             sources = self._preference_writer_sources.get(song_index, {})
@@ -446,6 +595,9 @@ class LevareDataset(StreamDataset):
 
 
 def collate_evidence(items, output):
+    if items[0].get('levare_pair_exercise'):
+        output['levare_writer_pairs'] = [(i, *it['levare_writer_pair']) for i, it in enumerate(items)
+                                         if it.get('levare_writer_pair') is not None]
     if 'levare_edit_example' in items[0]:
         output['levare_edit_example'] = [it['levare_edit_example'] for it in items]
     for key in items[0]:
