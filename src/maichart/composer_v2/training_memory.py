@@ -1,7 +1,7 @@
 """Training runtime policies with unchanged checkpoint weights and targets."""
 import sys
 
-POLICIES = ('auto', 'off', 'on')
+POLICIES = ('auto', 'off', 'on', 'auxiliary')
 PROJECTION_PACKING_CHOICES = ('off', 'on')
 
 
@@ -12,6 +12,8 @@ def checkpointing_scope(requested, device_type, total_bytes):
     # reports OOM. Leave room for the desktop on smaller display GPUs.
     if requested == 'on':
         return 'all'
+    if requested == 'auxiliary':
+        return 'auxiliary'
     if (requested == 'auto' and device_type == 'cuda' and sys.platform == 'win32'
             and total_bytes is not None and total_bytes <= 16 * 2**30):
         return 'decoder'

@@ -7,9 +7,9 @@ const V2_JOINT_DEVELOPMENT_FIELDS = [
 ];
 const V2_PREFIX_FIELDS = ['generated_prefix_mode', 'generated_prefix_bank'];
 const V2_INHERITED_LEARNING_FIELDS = [...V2_MUSICAL_CONTEXT_FIELDS, ...V2_JOINT_DEVELOPMENT_FIELDS,
-  ...V2_PREFIX_FIELDS, 'timing_recovery', 'lr_decay_end_step', 'intent_policy'];
+  ...V2_PREFIX_FIELDS, 'timing_recovery', 'lr_decay_end_step', 'intent_policy', 'training_window_events'];
 COMPOSER_V2_FIELDS.push(...V2_MUSICAL_CONTEXT_FIELDS, ...V2_JOINT_DEVELOPMENT_FIELDS, 'lr_decay_end_step', 'intent_policy', ...V2_PREFIX_FIELDS);
-COMPOSER_V2_FIELDS.push('hand_label_workers');
+COMPOSER_V2_FIELDS.push('hand_label_workers', 'training_window_events');
 const handPolicyNames = {contact_plan_v1:'动作预判（原版）',contact_memory_readout_v2:'预判＋手顺读出',contact_memory_v2:'预判＋手顺读出与反馈'};
 function v2FieldId(key,prefix="v2Train") { return prefix+key.split("_").map(v=>v[0].toUpperCase()+v.slice(1)).join(""); }
 function v2NumericValue(raw, label, {min=-Infinity, max=Infinity, integer=false,exclusiveMin=false}={}) {
@@ -42,6 +42,7 @@ function composerV2TrainingPayload(options={}) {
     const raw=valueOrDefault("#"+v2FieldId(key),"").trim();
     if(raw && key==='intent_policy' && element('#v2TrainIntentPolicy')?.disabled)continue;
     if(raw && key==='hand_plan_policy' && element('#v2TrainHandPlanPolicy')?.disabled)continue;
+    if(key==='training_window_events' && element('#v2TrainTrainingWindowEvents')?.disabled)continue;
     if(key.startsWith('hand_label_') && element('#v2HandLimitField')?.hidden)continue;
     if(raw!=="")payload[key]=strings.has(key)?raw:Number(raw);
   }
@@ -526,6 +527,8 @@ function applyComposerV2Inspection(data, {preserveEditableBatch=false}={}) {
   if(!data?.valid)return;
   const saved={...(data.args||{}),...(data.model_config||{})};
   saved.batch_layout ??= 'auto';
+  saved.training_window_events = saved.sequence_policy === 'continuous_events_v1'
+    ? data.training_contract?.training_window_events ?? saved.refresh_events ?? 16 : '';
   saved.onset_readout=data.model_config?.onset_readout_policy||'off';
   saved.rhythm_structure=data.model_config?.structure_policy||'off';
   saved.intensity_curve=data.model_config?.intensity_policy||'off';
@@ -4453,6 +4456,19 @@ function updateTrainingControls() {
     }
   }
   const levare = currentModelFamily() === "levare_v1";
+  const targetEvents = element('#v2TrainTrainingWindowEvents');
+  const inspection = checkpointInspection.key === currentCheckpointKey() ? checkpointInspection.data : null;
+  if (targetEvents && currentTrainingMode() !== 'fresh' && inspection?.valid
+      && inspection.model_config?.sequence_policy !== 'continuous_events_v1') {
+    targetEvents.disabled = true;
+    targetEvents.title = '此检查点使用旧版窗口。';
+  }
+  const memoryPolicy = element("#v2TrainActivationCheckpointing");
+  const auxiliaryMemory = memoryPolicy?.querySelector('option[value="auxiliary"]');
+  if (auxiliaryMemory) {
+    auxiliaryMemory.hidden = auxiliaryMemory.disabled = !levare;
+    if (!levare && memoryPolicy.value === 'auxiliary') memoryPolicy.value = 'auto';
+  }
   for (const [id, levareLabel] of [
     ["v2TrainFutureConfigurationPolicy", "自动（新训练用乐句衔接与留白，已有模型沿用检查点）"],
     ["v2TrainSpatialPolicy", "自动（新训练学习盘面走势，已有模型沿用检查点）"],
@@ -7094,6 +7110,10 @@ async function submitTrain(options = {}) {
     }
     if ((payload.activation_checkpointing ?? 'auto') !== 'auto' && backend.training_capabilities?.composer_v2_activation_checkpointing !== true) {
       throw new Error('指定训练显存优化方式需要更新后的 WebUI 后台，请重启后台后提交。');
+    }
+    if ((payload.training_window_events !== undefined || payload.activation_checkpointing === 'auxiliary')
+        && !backend.training_capabilities?.composer_v2_training_window_events) {
+      throw new Error('当前后台还未支持训练片段长度与额外写谱显存设置，请更新后台后提交。');
     }
     if ((payload.attention_projection_packing ?? 'auto') !== 'auto' && !backend.training_capabilities?.composer_v2_attention_projection_packing) {
       throw new Error('合并注意力投影需要新版 WebUI 后台。');

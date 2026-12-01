@@ -600,6 +600,8 @@ def _train(args):
     parent_path=Path(args.resume or args.init_checkpoint).resolve() if args.resume or args.init_checkpoint else None
     source_directory=parent_path.parent if parent_path else None
     family = getattr(args,'family',FAMILY)
+    if getattr(args, 'activation_checkpointing', 'auto') == 'auxiliary' and family != 'levare_v1':
+        raise ValueError('仅重算额外写谱只适用于 Levare')
     from .checkpoint import schema_for
     names = weight_names(family)
     artifacts=[directory/name for name in names]
@@ -1447,6 +1449,7 @@ def _train(args):
                     edit_rows = batch.get('levare_edit_example', ())
                     peak_batch = dict(epoch=epoch+1, batch=batch_index+1, tokens=batch['input_ids'].size(1),
                                       edit=bool(edit_rows and edit_rows[0]),
+                                      writer_pairs=len(batch.get('levare_writer_pairs', ())),
                                       preference_pairs=len(batch.get('levare_preferences', ())),
                                       gru_capture=model._training_gru.captures > previous_captures, bytes=peak)
                 elif peak_batch is not None and peak_batch['bytes'] != peak:

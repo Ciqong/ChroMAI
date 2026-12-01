@@ -35,6 +35,8 @@ def check(root):
     dataset = LevareDataset(manifest, cache_dir=root/'cache', audio_backend='native', max_tokens=128, landmark_actions=True,
                             onset_readout_policy='phase_audio_v1')
     song = dataset.songs[0]
+    for end in range(len(song.points) + 1):
+        assert dataset.history_boundary(song.points, end, song.history_token_offsets) == dataset.history_boundary(song.points, end)
     item = dataset.build_stream(song, [], Fraction(0))
     batch = collate_stream([item])
     config = ComposerV2Config(d_model=32, nhead=4, layers=2, dim_feedforward=64,
@@ -105,6 +107,26 @@ def check(root):
     (output['levare_plan_loss'] + output['levare_writer_pair_loss']).backward()
     for parameter in (model.levare_codes.weight, model.levare_code_scores.weight, model.levare_local_action.weight):
         assert torch.isfinite(parameter.grad).all() and parameter.grad.abs().sum() > 0
+    # Gradients from both the independent-code exercise and the editor must
+    # reach the same writer and audio weights when only extra reads are replayed.
+    from maichart.composer_v2.training_memory import configure
+    gradients = {}
+    for mode in ('off', 'auxiliary'):
+        configure(model, mode, torch.device('cpu'))
+        model.zero_grad(set_to_none=True)
+        torch.manual_seed(127)
+        result = model(training)
+        total, _ = model.loss(result, training)
+        total.backward()
+        current = {k: p.grad for k, p in model.named_parameters() if p.grad is not None}
+        if mode == 'off':
+            expected = total.detach()
+            gradients = {k: g.clone() for k, g in current.items()}
+        else:
+            torch.testing.assert_close(total.detach(), expected)
+            assert current.keys() == gradients.keys()
+            for name, grad in current.items():
+                torch.testing.assert_close(grad, gradients[name], rtol=2.e-5, atol=2.e-6, msg=name)
     sound = np.ones((96, 98))
     assert not acoustic_sections(sound).any()
     sound[43:, :48] += 3.

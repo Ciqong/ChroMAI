@@ -330,6 +330,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
                                               "composer_v2_exhaustion_policy": True,
                                               "composer_v2_memory_budgets": True,
                                               "composer_v2_activation_checkpointing": True,
+                                              "composer_v2_training_window_events": True,
                                               "composer_v2_timing_recovery": True,
                                               "composer_v2_reviewed_reference_policy": True,
                                               "composer_v2_phrase_rank_policy": True,

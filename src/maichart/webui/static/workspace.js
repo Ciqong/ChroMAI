@@ -57,7 +57,7 @@
 
   function trainingResourcePayload(mode) {
     const settings = composerV2TrainingPayload();
-    const keys = ["device", "precision", "batch_size", "activation_checkpointing", "decoder_flash_attention",
+    const keys = ["device", "precision", "batch_size", "training_window_events", "refresh_events", "activation_checkpointing", "decoder_flash_attention",
       "prepare_device", "cuda_memory_budget_gb", "finetune_scope", "levare_preferences"];
     if (mode === "fresh") keys.push("d_model", "layers", "nhead", "dim_feedforward", "audio_layers", "song_layers",
       "ticks_per_beat", "max_tokens", "window_beats", "history_beats", "future_beats", "audio_backend");
@@ -74,7 +74,7 @@
     let warning = false;
     const cudaModel = memory.device === "cuda";
     if (memory.levare_edit_peak && ["cuda", "xpu"].includes(memory.device)) {
-      notes.push(memory.levare_preference_peak ? "上端按稀疏长片段、补写及整批含真人 A/B 双稿粗估" : "上端按稀疏长片段与额外补写粗估");
+      notes.push(memory.levare_preference_peak ? "上端含长片段、额外写谱及真人 A/B 双稿" : "上端按长片段、补写或构思对照粗估");
     }
     const xpuModel = memory.device === "xpu";
     const cudaAudio = Boolean(memory.audio_peak_bytes);
@@ -339,6 +339,7 @@
       ...(value('v2TrainIntentPolicy')==='phrase_intent_v1' ? ['编排构思学习 · 启用（实验）'] : []),
       ...(handPlanEnabled() ? [`手顺学习 · ${handPolicyNames[effectiveHandPolicy()]}`] : []),
       `前文纠错训练 · ${nameOf('v2TrainTimingRecovery')}`,
+      ...(value('v2TrainTrainingWindowEvents') ? [`每个训练片段最多 ${value('v2TrainTrainingWindowEvents')} 组目标事件`] : []),
       `总目标 ${value("v2TrainEpochs")} 轮 · 批大小 ${value("v2TrainBatchSize")} × 累积 ${value("v2TrainGradAccumulation")}（单步等效 ${Number(value("v2TrainBatchSize"))*Number(value("v2TrainGradAccumulation"))}） · 精度 ${nameOf("v2TrainPrecision")}`,
       `显存优化：${nameOf("v2TrainActivationCheckpointing")} · CUDA 预算 ${Number(value("v2TrainCudaMemoryBudgetGb")) > 0 ? `${value("v2TrainCudaMemoryBudgetGb")} GiB` : "自动"} · 音频内存缓存 ${value("v2TrainAudioCacheGb", "0.25")} GiB`,
       `学习率 ${value("v2TrainLr")} · ${nameOf("v2TrainLrSchedule")}${value("v2TrainLrSchedule")!=="constant" && Number(value("v2TrainLrDecayEndStep"))>0 ? ` · 第 ${value("v2TrainLrDecayEndStep")} 步降至下限` : ""} · 音频特征 ${nameOf("v2TrainAudioBackend")}`,

@@ -434,8 +434,17 @@ class LevareDataset(StreamDataset):
                                     targets='whole_events_by_token_budget',
                                     audio_time='recording_seconds')
 
-    def history_boundary(self, points, prefix_end):
+    def history_boundary(self, points, prefix_end, offsets=None):
         end = len(points) if prefix_end is None else prefix_end
+        if offsets is not None and end:
+            # The vocabulary check already encoded every immutable source event.
+            # Keep exactly the same suffix as the backwards scan, including a
+            # last event that alone exceeds the nominal history budget.
+            required = offsets[end] - (self.max_tokens // 2 - 5)
+            if required <= 0:
+                return 0
+            index = int(offsets[:end].searchsorted(required))
+            return points[min(index, end - 1)].beat
         tokens = 5
         for index in range(end - 1, -1, -1):
             tokens += len(self.codec.encode_points((points[index],)))
@@ -502,8 +511,10 @@ class LevareDataset(StreamDataset):
         near = bisect_left(authored, float(beats[anchor]), lo=left, hi=right)
         selected = []
         nearest_first = sorted(range(left, right), key=lambda index: (abs(index - near), index))
+        offsets = getattr(song, 'history_token_offsets', None) if points is getattr(song, 'points', None) else None
         for index in nearest_first:
-            length = len(self.codec.encode_points((points[index],)))
+            length = (offsets[index + 1] - offsets[index] if offsets is not None
+                      else len(self.codec.encode_points((points[index],))))
             if length > budget:
                 break
             selected.append(index)
@@ -541,6 +552,7 @@ class LevareDataset(StreamDataset):
     def __getitem__(self, index):
         output = super().__getitem__(index)
         output['levare_edit_example'] = (index + self.training_epoch) % 8 == 0
+        output['levare_draft_token_ids'] = self.codec.tgt_id, self.codec.at_id
         song_index, _ = self.windows[index]
         if song_index not in self._teacher_cache:
             from .cache import read_or_build
@@ -595,6 +607,13 @@ class LevareDataset(StreamDataset):
 
 
 def collate_evidence(items, output):
+    if 'levare_draft_token_ids' in items[0]:
+        # Count on the final CPU batch, after any prefix replacement, to avoid
+        # making the GPU finish the whole writer before starting the review.
+        target_id, onset_id = items[0]['levare_draft_token_ids']
+        ids = output['input_ids'].numpy()
+        after_target = np.logical_or.accumulate(ids == target_id, axis=1)
+        output['levare_draft_events'] = int(np.count_nonzero(after_target & (ids == onset_id), axis=1).max())
     if items[0].get('levare_pair_exercise'):
         output['levare_writer_pairs'] = [(i, *it['levare_writer_pair']) for i, it in enumerate(items)
                                          if it.get('levare_writer_pair') is not None]

@@ -12,6 +12,7 @@ from maichart.portable_paths import material_path
 from maichart.generation.model_compatibility import COMPOSER_V2_FAMILY, COMPOSER_V2_SCHEMAS, LEVARE_V1_FAMILY
 from maichart.composer_v2 import intent_policy, spatial_policy
 from maichart.composer_v2 import hand_plan
+from maichart.composer_v2.training_memory import POLICIES as MEMORY_POLICIES
 from .composer_api import _path, _int, _float, _arg
 
 FAMILY = COMPOSER_V2_FAMILY
@@ -334,13 +335,16 @@ def estimate_resources(handler, payload):
     else:
         device = _choice(payload, 'device', 'auto', ('auto', 'cpu', 'cuda', 'xpu'))
         precision = _choice(payload, 'precision', 'auto', ('auto', 'bf16', 'fp16', 'fp32'))
+        refresh_events = _integer(payload, 'refresh_events', config.refresh_events, minimum=1)
         requested = dict(
             requested_device=contract.get('device_type', device) if device == 'auto' else device,
             preference_training=bool(payload.get('levare_preferences') or
                                      (contract.get('levare') or {}).get('preference_identity')),
             requested_precision=contract.get('precision', precision) if precision == 'auto' else precision,
             batch=_integer(payload, 'batch_size', contract.get('batch_size', TRAIN_DEFAULTS['batch_size']), minimum=1),
-            activation_checkpointing=_choice(payload, 'activation_checkpointing', 'auto', ('auto', 'off', 'on')),
+            training_window_events=_integer(payload, 'training_window_events',
+                contract.get('training_window_events', refresh_events), minimum=1),
+            activation_checkpointing=_choice(payload, 'activation_checkpointing', 'auto', MEMORY_POLICIES),
             decoder_flash_attention=_choice(payload, 'decoder_flash_attention', 'off', ('off', 'on')),
             audio_device=_choice(payload, 'prepare_device', 'auto', AUDIO_DEVICES),
             cuda_budget=_float(payload, 'cuda_memory_budget_gb', 0., minimum=0),
@@ -448,6 +452,8 @@ def start_train(handler,payload,*,runtime):
     directory=_path(payload.get("checkpoint_dir") or f"checkpoints/{family}","checkpoint_dir")
     mode=_choice(payload,"mode",payload.get("training_mode","fresh"),{"fresh","resume","finetune"})
     payload = _levare_training_options(payload, family, mode)
+    if payload.get('activation_checkpointing') == 'auxiliary' and family != LEVARE_V1_FAMILY:
+        raise ValueError('仅重算额外写谱只适用于 Levare')
     preferences = payload.get("levare_preferences")
     if preferences is not None and not isinstance(preferences, str):
         raise ValueError("真人候选对照文件路径必须是文本")
@@ -487,6 +493,16 @@ def start_train(handler,payload,*,runtime):
     intent = intent_policy.resolve(intent_requested, saved=fixed if parent else None,
                                    resume=mode == 'resume', sequence=sequence_policy)
     parent_contract = (checked.get('training_contract') or {}) if parent else {}
+    train_window = None
+    refresh_events = _integer(payload, 'refresh_events', 16, minimum=1)
+    if sequence_policy == 'continuous_events_v1':
+        saved_window = parent_contract.get('training_window_events', refresh_events)
+        train_window = _integer(payload, 'training_window_events', saved_window if mode == 'resume' else refresh_events,
+                                minimum=1)
+        if mode == 'resume' and train_window != saved_window:
+            raise ValueError('断点续训须沿用原训练片段长度。调整长度请在新目录微调。')
+    elif payload.get('training_window_events') is not None:
+        raise ValueError('训练片段的目标事件数需要连续事件模型。')
     scope_requested = _choice(payload, 'finetune_scope', 'auto', FINETUNE_SCOPE_CHOICES)
     scope = resolve_finetune_scope(scope_requested, parent_contract, resume=mode == 'resume',
                                    initialized=mode == 'finetune', intent_policy=intent,
@@ -669,9 +685,11 @@ def start_train(handler,payload,*,runtime):
             capacity_value=_integer(payload,capacity_key,capacity_default,minimum=1)
             _arg(args,'--'+capacity_key.replace('_','-'),capacity_value)
             settings[capacity_key]=capacity_value
-    refresh_events=_integer(payload,'refresh_events',16,minimum=1)
     _arg(args,'--refresh-events',refresh_events);_arg(args,'--sequence-policy',sequence_policy)
     settings.update(refresh_events=refresh_events,sequence_policy=sequence_policy)
+    if train_window is not None:
+        _arg(args, '--training-window-events', train_window)
+        settings['training_window_events'] = train_window
     inherited_audio_block = (checked.get('model_config') or {}).get('local_audio_block_beats', 1) if parent else 1
     audio_block = _choice(payload, 'local_audio_block_beats', 'auto', {'auto', '1', '2'})
     audio_block = inherited_audio_block if audio_block == 'auto' else int(audio_block)
@@ -685,7 +703,7 @@ def start_train(handler,payload,*,runtime):
     from maichart.composer_v2.acceleration import AUDIO_DEVICES
     from maichart.composer_v2.defaults import LR_SCHEDULES
     from maichart.composer_v2.learning_rate import validate as validate_lr_plan
-    choices=dict(lr_schedule=set(LR_SCHEDULES),audio_backend={"mert","native"},prepare_device=set(AUDIO_DEVICES),device={"auto","cuda","cpu","xpu"},precision={"bf16","fp16","fp32","auto"},activation_checkpointing={'auto','off','on'},attention_projection_packing={'auto','off','on'},decoder_flash_attention={'off','on'})
+    choices=dict(lr_schedule=set(LR_SCHEDULES),audio_backend={"mert","native"},prepare_device=set(AUDIO_DEVICES),device={"auto","cuda","cpu","xpu"},precision={"bf16","fp16","fp32","auto"},activation_checkpointing=MEMORY_POLICIES,attention_projection_packing={'auto','off','on'},decoder_flash_attention={'off','on'})
     zeros={"warmup_steps","future_beats","history_beats","validation_max_batches","seed","max_steps","limit_charts","save_every","early_stopping_patience"}
     for key,default in TRAIN_DEFAULTS.items():
         if key in ('cuda_memory_budget_gb', 'audio_cache_gb') and isinstance(payload.get(key), bool):

@@ -82,8 +82,14 @@ class Levare(ComposerV2):
             value = layer.norms[0](summary)
             # Save the normal attention intermediates for tiny summaries.
             # Longer scenes keep the bounded-memory backward used by the writer.
-            read = layer.self_attention(value, value, key_mask=valid,
-                                        recompute_normalization=summary.size(1) > 4)
+            if self.training and summary.size(1) == 1:
+                # One summary has exactly one possible attention destination.
+                # The final validity mask discards empty draft rows.
+                attention = layer.self_attention
+                read = attention.out(attention.v(value))
+            else:
+                read = layer.self_attention(value, value, key_mask=valid,
+                                            recompute_normalization=summary.size(1) > 4)
             summary = summary + layer.drop(read)
             summary = summary + layer.drop(layer.ff(layer.norms[3](summary)))
         return summary * valid[..., None]
@@ -404,7 +410,9 @@ class Levare(ComposerV2):
         ids = batch['input_ids']
         onset = ids.eq(self.codec.ids['[AT]']) & (ids.eq(self.codec.tgt_id).cumsum(1) > 0)
         group = onset.cumsum(1)
-        count = int(group[:, -1].max())
+        count = batch.get('levare_draft_events')
+        if count is None:
+            count = int(group[:, -1].max())
         if not count:
             return self.levare_review_score.weight.sum() * 0.
         shape = (ids.size(0), count + 1)
@@ -485,13 +493,14 @@ class Levare(ComposerV2):
         return reconstruction + (cost * known).sum() / known.sum().clamp_min(1)
 
     @staticmethod
-    def _edit_prefix(batch, cache, indices, review):
+    def _edit_prefix(batch, cache, indices, review, selected=None):
         # A causal decoder has no path from later input tokens to a selected
         # earlier logit. The complete retained draft stays visible in review.
         width = batch['input_ids'].size(1)
-        selected = indices.tolist()
+        if selected is None:
+            selected = indices.tolist()
         limit = 1 + max(i % width for i in selected)
-        editor = dict(batch, levare_review=review)
+        editor = dict(batch, levare_review=review, levare_auxiliary_decode=True)
         for name in ('input_ids', 'token_beats', 'token_mask', 'reference_evidence',
                      'paired_music_features', 'hand_timeline', 'curve_left', 'curve_right',
                      'curve_mix', 'curve_override_queries'):
@@ -526,7 +535,8 @@ class Levare(ComposerV2):
         ids = batch['input_ids']
         row, pos, a, b, token_a, token_b = torch.tensor(examples, device=ids.device).T
         indices = row * ids.size(1) + pos
-        probe, scoped = self._edit_prefix(batch, cache, indices, None)
+        selected = [row_index * ids.size(1) + column for row_index, column, *_ in examples]
+        probe, scoped = self._edit_prefix(batch, cache, indices, None, selected)
         plan = scoped['levare_plan']
         beats = batch['token_beats'].new_zeros((len(ids), 1))
         beats[row, 0] = batch['token_beats'][row, pos]
@@ -604,11 +614,19 @@ class Levare(ComposerV2):
     def forward(self, batch, *, audio_cache=None):
         cache = self.encode_audio(batch) if audio_cache is None else audio_cache
         edit_rows = batch.get('levare_edit_example', ())
-        if self.training and edit_rows and edit_rows[0] and 'labels' in batch and 'layout_replay' not in batch:
-            # The second teacher-forced decode adds a retained-draft context;
-            # its input token IDs, beat positions and audio tile map are identical.
-            # Share geometry and indices, keeping activations and dropout independent.
+        rereads = (edit_rows and edit_rows[0]) or (self.config.levare_action_grounding
+                                                   and batch.get('levare_writer_pairs'))
+        if self.training and rereads and 'labels' in batch and 'layout_replay' not in batch:
             cache = dict(cache, edit_input_features={})
+            if torch.is_grad_enabled() and (not getattr(self, 'activation_checkpointing', False)
+                                            or getattr(self, 'activation_checkpointing_scope', 'all') == 'auxiliary'):
+                # The main, edited and alternative-code drafts hear exactly the
+                # same encoded audio. Only the queries and their dropout differ.
+                # Each forward owns these differentiable projections.
+                cache['writer_audio_kv'] = {
+                    layer: (layer.local_attention.memory(cache['local']),
+                            layer.song_attention.memory(cache['song']) if layer.song_attention is not None else None)
+                    for layer in self.decoder}
         result = super().forward(batch, audio_cache=cache)
         plan = cache['levare_plan']
         if 'labels' not in batch:

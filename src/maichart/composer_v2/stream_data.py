@@ -120,6 +120,10 @@ class StreamDataset(ComposerV2Dataset):
                 song.reviewed_event_seconds = song.clock.at_floats(np.asarray(song.point_beats, dtype=np.float64))
             token_lengths = song.event_token_lengths
             song.event_token_lengths = []
+            if getattr(self, 'levare_stream', False):
+                offsets = np.zeros(len(token_lengths) + 1, dtype=np.int64)
+                np.cumsum(token_lengths, out=offsets[1:])
+                song.history_token_offsets = offsets
             weight_fn = region_component_weights if legacy_zero_resume else zero_unmarked_region_weights
             for begin, end, length in self._authored_slices(
                     song, token_lengths, self.training_window_events, reviewed, weight_fn):
@@ -504,7 +508,9 @@ class StreamDataset(ComposerV2Dataset):
         levare = getattr(self, 'levare_stream', False)
         levare_reference = levare and reference_start is _SELECT_REFERENCE and not history_exclude
         if levare:
-            boundary = self.history_boundary(points, _prefix_end)
+            offsets = (getattr(song, 'history_token_offsets', None)
+                       if _prefix_end is not None and points is getattr(song, 'points', None) else None)
+            boundary = self.history_boundary(points, _prefix_end, offsets)
         if _prefix_end is None:
             known = list(points)
             if any(p.beat > cursor for p in known):

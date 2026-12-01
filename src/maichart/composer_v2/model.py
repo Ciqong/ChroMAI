@@ -186,7 +186,8 @@ class Attention(nn.Module):
         return tuple(self.split(part) for part in F.linear(value,*self._inference_qkv).chunk(3,dim=-1))
 
     def forward(self,query,memory=None,*,kv=None,key_mask=None,causal=False,past_length=0,query_beats=None,key_beats=None,
-                projected_query=None, key_normalized=False, prepared_mask=None, recompute_normalization=True):
+                projected_query=None, key_normalized=False, prepared_mask=None, recompute_normalization=True,
+                beat_features=None):
         if projected_query is not None:
             q=projected_query
             k,v=kv
@@ -201,7 +202,7 @@ class Attention(nn.Module):
         if causal and not implicit_causal and not (q.size(-2)==1 and past_length+1==k.size(-2)):
             allowed=torch.arange(k.size(-2),device=q.device)[None,:] <= (torch.arange(q.size(-2),device=q.device)[:,None]+past_length)
             mask=allowed[None,None] if mask is None else mask&allowed[None,None]
-        mask = prepared_mask if prepared_mask is not None else self.beat_mask(mask,query_beats,key_beats,q.dtype)
+        mask = prepared_mask if prepared_mask is not None else self.beat_mask(mask,query_beats,key_beats,q.dtype,beat_features)
         # Fused low-precision backward loses softmax's zero-sum score gradient
         # when audio keys acquire a large common offset. The resulting error
         # is amplified by those keys, even with finite losses and gradient clipping.
@@ -231,15 +232,21 @@ class Attention(nn.Module):
             attended=F.scaled_dot_product_attention(q,k,v,attn_mask=mask,dropout_p=0.,is_causal=implicit_causal)
         return self.out(attended.transpose(1,2).reshape(query.shape))
 
-    def beat_mask(self, mask, query_beats, key_beats, dtype):
+    def beat_features(self, query_beats, key_beats):
+        gap = key_beats[:, None, :] - query_beats[:, :, None]
+        past, future = (-gap).clamp_min(0), gap.clamp_min(0)
         if hasattr(self,'relative_beat'):
-            gap=key_beats[:,None,:]-query_beats[:,:,None]
-            features=torch.stack((torch.log1p((-gap).clamp_min(0)),torch.log1p(gap.clamp_min(0))),-1)
+            return torch.stack((torch.log1p(past), torch.log1p(future)), -1)
+        return past[:, None], future[:, None]
+
+    def beat_mask(self, mask, query_beats, key_beats, dtype, features=None):
+        if hasattr(self,'relative_beat'):
+            if features is None:
+                features = self.beat_features(query_beats, key_beats)
             bias=torch.einsum('bqkf,hf->bhqk',features,self.relative_beat)
         elif self.local:
-            gap=key_beats[:,None,:]-query_beats[:,:,None]
-            bias=-(F.softplus(self.past)[None,:,None,None]*(-gap[:,None]).clamp_min(0)
-                   +F.softplus(self.future)[None,:,None,None]*gap[:,None].clamp_min(0))
+            past, future = self.beat_features(query_beats, key_beats) if features is None else features
+            bias=-(F.softplus(self.past)[None,:,None,None]*past + F.softplus(self.future)[None,:,None,None]*future)
         else:
             return mask
         return (bias.masked_fill(~mask,-torch.inf) if mask is not None else bias).to(dtype)
@@ -331,7 +338,8 @@ class DecoderBlock(nn.Module):
         state['unit_length'] = length
         return unit[..., :length, :]
 
-    def forward(self,x,condition,token_mask,beats,audio,*,state=None,groups=None,right_padded=False,step_clock=None):
+    def forward(self,x,condition,token_mask,beats,audio,*,state=None,groups=None,right_padded=False,step_clock=None,
+                beat_geometry=None):
         value=self.norms[0](x+condition[:,None])
         if state is not None:
             q=None
@@ -375,10 +383,15 @@ class DecoderBlock(nn.Module):
         else:
             tiles,indices,valid=groups
             packed=query.flatten(0,1).index_select(0,indices.flatten()).reshape(*indices.shape,query.size(-1))
+            if beat_geometry is None:
+                key_mask = audio['local_mask'].index_select(0, tiles)
+                local_features = self.local_attention.beat_features(
+                    beats.flatten().index_select(0, indices.flatten()).reshape_as(indices),
+                    audio['local_beats'].index_select(0, tiles))
+            else:
+                key_mask, local_features, _ = beat_geometry
             attended=self.local_attention(packed,kv=tuple(v.index_select(0,tiles) for v in local_kv),
-                key_mask=audio['local_mask'].index_select(0,tiles),
-                query_beats=beats.flatten().index_select(0,indices.flatten()).reshape_as(indices),
-                key_beats=audio['local_beats'].index_select(0,tiles))
+                key_mask=key_mask, beat_features=local_features)
             attended=(attended*valid[...,None]).flatten(0,1)
             attended=attended.new_zeros(query.numel()//query.size(-1),query.size(-1)).index_add(0,indices.flatten(),attended).reshape_as(query)
         x=x+self.drop(attended)
@@ -389,11 +402,14 @@ class DecoderBlock(nn.Module):
                 song_read=self.song_attention.read_audio_step(query,song_kv,audio['song_mask'],beats,
                     audio.get('song_beats'),None,step_clock,state.setdefault('song_step',{}))
             else:
-                song_read=self.song_attention(query,kv=song_kv,key_mask=audio['song_mask'],query_beats=beats,key_beats=audio.get('song_beats'))
+                song_read=self.song_attention(query,kv=song_kv,key_mask=audio['song_mask'],query_beats=beats,
+                    key_beats=audio.get('song_beats'), beat_features=beat_geometry[2] if beat_geometry is not None else None)
             x=x+self.drop(song_read)
         return x+self.drop(self.ff(self.norms[3](x)))
 
     def local_memory(self,audio,state):
+        if state is None and 'writer_audio_kv' in audio:
+            return audio['writer_audio_kv'][self][0]
         local_kv=state.get('local_kv') if state is not None else None
         if local_kv is not None and local_kv[0].size(0)<audio['local'].size(0):
             # Within one context, newly discovered audio tiles only append.
@@ -407,6 +423,8 @@ class DecoderBlock(nn.Module):
         return local_kv
 
     def song_memory(self,audio,state):
+        if state is None and 'writer_audio_kv' in audio:
+            return audio['writer_audio_kv'][self][1]
         song_kv=state.get('song_kv') if state is not None else None
         if song_kv is None:
             song_kv=self.song_attention.memory(audio['song'])
@@ -415,9 +433,10 @@ class DecoderBlock(nn.Module):
 
 
 class ComposerV2(nn.Module):
-    def _training_block(self, layer, *args, **kwargs):
+    def _training_block(self, layer, *args, auxiliary=False, **kwargs):
+        scope = getattr(self, 'activation_checkpointing_scope', 'all')
         if (self.training and torch.is_grad_enabled() and getattr(self, 'activation_checkpointing', False)
-                and (getattr(self, 'activation_checkpointing_scope', 'all') != 'decoder' or isinstance(layer, DecoderBlock))):
+                and (scope == 'all' or isinstance(layer, DecoderBlock) and (scope == 'decoder' or auxiliary))):
             from torch.utils.checkpoint import checkpoint
             return checkpoint(layer, *args, use_reentrant=False, preserve_rng_state=True, **kwargs)
         return layer(*args, **kwargs)
@@ -751,8 +770,23 @@ class ComposerV2(nn.Module):
             x=accelerated
         else:
             state.pop('cuda_graph_tail',None)
+            beat_geometry = None
+            if self.training and self.config.family == 'levare_v1' and isinstance(groups, tuple):
+                # All layers read the same audio positions on this draft. Only
+                # their learned beat penalties differ. Edited prefixes get a new grid.
+                tiles, indices, _ = groups
+                packed_beats = beats.flatten().index_select(0, indices.flatten()).reshape_as(indices)
+                local = self.decoder[0].local_attention.beat_features(packed_beats, cache['local_beats'][tiles])
+                song = None
+                if len(self.decoder) > 1 and hasattr(self.decoder[1].song_attention, 'relative_beat'):
+                    song = self.decoder[1].song_attention.beat_features(beats, cache['song_beats'])
+                    if torch.is_autocast_enabled(x.device.type):
+                        song = song.to(torch.get_autocast_dtype(x.device.type))
+                beat_geometry = cache['local_mask'][tiles], local, song
             for i,layer in enumerate(self.decoder):
                 x=self._training_block(layer,x,condition,batch['token_mask'],beats,cache,
+                    beat_geometry=beat_geometry,
+                    auxiliary=batch.get('levare_auxiliary_decode', False) or batch.get('levare_preference_writer', False),
                     state=state['layers'][i] if use_cache else None,groups=groups,
                     right_padded=batch.get('right_padded_tokens',False),
                     step_clock=batch.get('single_step_clock') if isinstance(groups,int) and use_cache else None)
