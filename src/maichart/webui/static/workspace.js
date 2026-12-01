@@ -58,7 +58,7 @@
   function trainingResourcePayload(mode) {
     const settings = composerV2TrainingPayload();
     const keys = ["device", "precision", "batch_size", "activation_checkpointing", "decoder_flash_attention",
-      "prepare_device", "cuda_memory_budget_gb", "finetune_scope"];
+      "prepare_device", "cuda_memory_budget_gb", "finetune_scope", "levare_preferences"];
     if (mode === "fresh") keys.push("d_model", "layers", "nhead", "dim_feedforward", "audio_layers", "song_layers",
       "ticks_per_beat", "max_tokens", "window_beats", "history_beats", "future_beats", "audio_backend");
     if (mode === "finetune") keys.push("audio_layers");
@@ -73,6 +73,9 @@
     const notes = [];
     let warning = false;
     const cudaModel = memory.device === "cuda";
+    if (memory.levare_edit_peak && ["cuda", "xpu"].includes(memory.device)) {
+      notes.push(memory.levare_preference_peak ? "上端按稀疏长片段、补写及整批含真人 A/B 双稿粗估" : "上端按稀疏长片段与额外补写粗估");
+    }
     const xpuModel = memory.device === "xpu";
     const cudaAudio = Boolean(memory.audio_peak_bytes);
     if (cudaModel || xpuModel || cudaAudio) {

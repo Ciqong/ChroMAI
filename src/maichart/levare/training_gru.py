@@ -110,6 +110,7 @@ class _UseRecorded(torch.autograd.Function):
 class TrainingGRU:
     def __init__(self):
         self.recording = None
+        self.captures = 0
         self.key = None
         self.pending = None
         self.hits = 0
@@ -157,6 +158,7 @@ class TrainingGRU:
             if self.unavailable:
                 return gru(x)[0]
             self.key = key
+            self.captures += 1
         else:
             self.pending = None
             self.hits = 0

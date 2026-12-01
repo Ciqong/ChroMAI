@@ -1305,6 +1305,8 @@ def _train(args):
     if device.type=="cuda":torch.cuda.reset_peak_memory_stats(device)
     elif device.type=='xpu':torch.xpu.reset_peak_memory_stats(device)
     initial_steps = state['optimizer_steps']
+    track_peak_batch = family == 'levare_v1' and device.type == 'cuda'
+    peak_batch = None
     for epoch in range(int(state["epoch"]),args.epochs):
         sampler.set_epoch(epoch)
         cursor=int(state["batch_cursor"]) if epoch==state["epoch"] else 0
@@ -1316,6 +1318,9 @@ def _train(args):
         epoch_mass=float(state.get("epoch_weight_sum",0.))
         pending=[]
         for batch_index,batch in _batches(loader,cursor,pending=pending):
+            if track_peak_batch:
+                previous_peak = torch.cuda.max_memory_allocated(device)
+                previous_captures = model._training_gru.captures
             now=time.perf_counter();data_sec+=now-previous
             tokens,mass,time_mass,component_mass,relation_mass=_cpu_budget(batch,time_tokens)
             input_tokens+=int(batch['token_mask'].sum())
@@ -1410,6 +1415,16 @@ def _train(args):
                     intent_group.zero_()
                 group_mass=0.;group_time_mass=0.;group_component_mass=0.;group_phase_mass=0.;group_relation_mass=0.
                 state.update(epoch=epoch,batch_cursor=batch_index+1,update_attempts=attempt+1)
+            if track_peak_batch:
+                peak = torch.cuda.max_memory_allocated(device)
+                if peak > previous_peak:
+                    edit_rows = batch.get('levare_edit_example', ())
+                    peak_batch = dict(epoch=epoch+1, batch=batch_index+1, tokens=batch['input_ids'].size(1),
+                                      edit=bool(edit_rows and edit_rows[0]),
+                                      preference_pairs=len(batch.get('levare_preferences', ())),
+                                      gru_capture=model._training_gru.captures > previous_captures, bytes=peak)
+                elif peak_batch is not None and peak_batch['bytes'] != peak:
+                    peak_batch = None
             ended=time.perf_counter();compute_sec+=ended-now
             if boundary and ended-last_position>=5.:
                 emit('position',stage='training',epoch=epoch+1,batch=batch_index+1,total=len(loader),
@@ -1442,6 +1457,7 @@ def _train(args):
                     data_sec=data_sec,compute_sec=compute_sec,compute_measurement="host_submission_wall_including_update_boundary_wait",
                     prefetch={"consumer_wait_sec":data_sec,"max_batches":1},elapsed_sec=elapsed,lr=optimizer.param_groups[0]["lr"],
                     audio_banks=dataset.audio_store.mapping_stats(),grad_norm=float(norm.detach()) if finite else None,**cuda_stats(device),
+                    **({'levare_peak_batch': peak_batch} if track_peak_batch else {}),
                     gpu_peak_bytes=(torch.cuda.max_memory_allocated(device) if device.type=="cuda" else
                                     torch.xpu.max_memory_allocated(device) if device.type=='xpu' else 0),
                     **supervision_audit())

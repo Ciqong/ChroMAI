@@ -82,8 +82,16 @@ def _context_shape(config, long_batch):
 
 
 def _training_peak(config, vocab, parameters, trainable, batch, act_bytes, recompute,
-                   flash_decoder, long_batch):
+                   flash_decoder, long_batch, preference_training=False, bf16_replay=False):
     tokens, tiles, local_frames = _context_shape(config, long_batch)
+    levare = config.family == 'levare_v1'
+    if levare:
+        # Levare's local tile covers 113 native-time frames before stride 2.
+        local_frames = 57
+        if long_batch:
+            # Sparse notes at distant beats can each open a tile. The old
+            # fixed history/window beat count does not limit a Levare slice.
+            tiles = min(tokens, max(tiles, (tokens + 7) // 8))
     width, ffn, heads = config.d_model, config.dim_feedforward, config.nhead
     sequence = batch * tokens
     local = batch * tiles * local_frames
@@ -125,6 +133,31 @@ def _training_peak(config, vocab, parameters, trainable, batch, act_bytes, recom
     autocast_weights = 2 * parameters if act_bytes == 2 else 0
     backward_peak = (resident + audio_inputs + audio_saved + decoder_saved + working_layer
                      + max(bias_workspace, self_workspace) + vocabulary_loss + autocast_weights)
+    if levare:
+        from maichart.levare.data import MAX_CANDIDATES, MAX_CHANGES, MUSIC_DIM
+        music = batch * MAX_CANDIDATES
+        # The model reads an additional full-song bank alongside the v2 summary.
+        # Long batches include infill, for which the automatic decoder policy
+        # also recomputes the extra song blocks.
+        music_saved = (4 * width if recompute == 'all' or long_batch and recompute == 'decoder'
+                       else encoder_layer)
+        events = min(tokens, max(1, tokens // 8))
+        full_song = music * (4 * (1024 + MUSIC_DIM) + music_saved * config.song_layers)
+        review = 2 * batch * events * (encoder_layer * config.song_layers + 4 * width)
+        agenda = sequence * MAX_CHANGES * (4 * 3 + 1)
+        recurrent = music * 6 * 32 * act_bytes
+        if bf16_replay:
+            # A recording retains per-position buffers even for small batches.
+            # Allow additional recording workspace in the high scenario.
+            recurrent += MAX_CANDIDATES * (64 if not long_batch else 128) * 1024
+        extra = full_song + review + agenda + recurrent
+        backward_peak += extra
+        if long_batch:
+            backward_peak += decoder_saved + vocabulary_loss + agenda
+            if preference_training:
+                # A/B passes share the parameter and optimizer storage. Each
+                # eligible recording can contribute two additional live tapes.
+                backward_peak += 2 * (extra + audio_inputs + audio_saved + decoder_saved + vocabulary_loss)
     return max(optimizer_peak, backward_peak)
 
 
@@ -147,7 +180,7 @@ def _generation_peak(config, vocab, parameters, long_batch):
 def estimate_memory(config, vocab, parameters, trainable, *, mode, requested_device,
                     requested_precision='auto', batch=1, activation_checkpointing='auto',
                     decoder_flash_attention='off', cuda_budget=0., audio_device='auto',
-                    inference_backend='auto', count=1, parallel=1):
+                    inference_backend='auto', count=1, parallel=1, preference_training=False):
     import torch
 
     training = mode != 'generate'
@@ -182,7 +215,8 @@ def estimate_memory(config, vocab, parameters, trainable, *, mode, requested_dev
         if training:
             act_bytes = 4 if precision == 'fp32' or precision == 'auto' and long_batch else 2
             size = _training_peak(config, vocab, parameters, trainable, batch, act_bytes,
-                                  scope, flash and act_bytes == 2, long_batch)
+                                  scope, flash and act_bytes == 2, long_batch, preference_training,
+                                  device == 'cuda' and act_bytes == 2 and precision != 'fp16')
         else:
             size = _generation_peak(config, vocab, parameters, long_batch)
         # CUDA/runtime allocations and the caching allocator depend on the host.
@@ -206,6 +240,8 @@ def estimate_memory(config, vocab, parameters, trainable, *, mode, requested_dev
     combined = peak if device == 'xpu' else [max(value, audio) for value, audio in zip(peak, audio_peak or (0, 0))]
     cuda_report = {key: cuda[key] for key in ('name', 'free_bytes', 'total_bytes')} if cuda else None
     return dict(device=device, precision=precision, peak_bytes=combined, model_peak_bytes=peak,
+                levare_edit_peak=training and config.family == 'levare_v1',
+                levare_preference_peak=training and config.family == 'levare_v1' and preference_training,
                 audio_peak_bytes=audio_peak, workers=workers, activation_checkpointing=scope,
                 tokens_per_sample=[_context_shape(config, long_batch)[0] for long_batch in (False, True)],
                 batch_size=batch if training else None, cuda=cuda_report,

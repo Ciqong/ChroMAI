@@ -109,12 +109,18 @@ def positions(values,width):
     return torch.stack((angle.sin(),angle.cos()),-1).flatten(-2)[...,:width]
 
 
-def _stable_biased_attention(query, key, value, mask, causal):
+def _stable_biased_attention(query, key, value, mask, causal, efficient=False):
     from torch.nn.attention import SDPBackend, sdpa_kernel
 
-    with torch.autocast('cuda', enabled=False), sdpa_kernel(SDPBackend.MATH):
+    efficient = efficient and not torch.are_deterministic_algorithms_enabled()
+    backends = [SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH] if efficient else SDPBackend.MATH
+    with torch.autocast('cuda', enabled=False), sdpa_kernel(backends):
+        bias = mask.float()
+        if efficient and bias.stride(-2) % 8:
+            # The CUDA kernel accepts arbitrary key lengths with an aligned row stride.
+            bias = F.pad(bias, (0, (-bias.size(-1)) % 8))[..., :bias.size(-1)]
         return F.scaled_dot_product_attention(
-            query.float(), key.float(), value.float(), attn_mask=mask.float(),
+            query.float(), key.float(), value.float(), attn_mask=bias,
             dropout_p=0., is_causal=causal).to(query.dtype)
 
 
@@ -127,14 +133,15 @@ def _normalized_qk(query, key):
     return _rms_unit(query), _rms_unit(key)
 
 
-def _normalized_attention(query, key, value, mask, causal, stable):
+def _normalized_attention(query, key, value, mask, causal, stable, efficient=False):
     query, key = _normalized_qk(query, key)
     if stable:
-        return _stable_biased_attention(query, key, value, mask, causal)
+        return _stable_biased_attention(query, key, value, mask, causal, efficient)
     return F.scaled_dot_product_attention(query, key, value, attn_mask=mask, dropout_p=0., is_causal=causal)
 
 
 class Attention(nn.Module):
+    efficient_fp32_bias = False
     pack_projections = False
     _inference_qkv = None
 
@@ -200,7 +207,7 @@ class Attention(nn.Module):
             # do not retain both raw and normalized Q/K buffers per layer.
             if torch.is_grad_enabled() and q.is_cuda and recompute_normalization:
                 from torch.utils.checkpoint import checkpoint
-                attended = checkpoint(_normalized_attention, q, k, v, mask, implicit_causal, biased_training,
+                attended = checkpoint(_normalized_attention, q, k, v, mask, implicit_causal, biased_training, self.efficient_fp32_bias,
                                       use_reentrant=False, preserve_rng_state=False)
             else:
                 attended = _normalized_attention(q, k, v, mask, implicit_causal, biased_training)
@@ -208,7 +215,7 @@ class Attention(nn.Module):
             from torch.utils.checkpoint import checkpoint
             # Recompute only attention probabilities rather than retaining an
             # FP32 query-by-key matrix for every audio/decoder layer.
-            attended = checkpoint(_stable_biased_attention, q, k, v, mask, implicit_causal,
+            attended = checkpoint(_stable_biased_attention, q, k, v, mask, implicit_causal, self.efficient_fp32_bias,
                                   use_reentrant=False, preserve_rng_state=False)
         else:
             attended=F.scaled_dot_product_attention(q,k,v,attn_mask=mask,dropout_p=0.,is_causal=implicit_causal)

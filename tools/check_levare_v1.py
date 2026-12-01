@@ -27,14 +27,15 @@ def check(root):
     manifest = root / 'manifest.json'
     manifest.write_text(json.dumps({'songs': [{'maidata_path': str(chart), 'audio_path': str(audio),
         'difficulties': [{'index': 5, 'level': '13'}]}]}), encoding='utf-8')
-    dataset = LevareDataset(manifest, cache_dir=root/'cache', audio_backend='native', max_tokens=128)
+    dataset = LevareDataset(manifest, cache_dir=root/'cache', audio_backend='native', max_tokens=128,
+                            onset_readout_policy='phase_audio_v1')
     song = dataset.songs[0]
     item = dataset.build_stream(song, [], Fraction(0))
     batch = collate_stream([item])
     config = ComposerV2Config(d_model=32, nhead=4, layers=2, dim_feedforward=64,
                               audio_layers=1, song_layers=1, dropout=0., audio_backend='native',
                               sequence_policy='continuous_events_v1', family='levare_v1',
-                              max_tokens=128, condition_policy='radar_style_v1')
+                              max_tokens=128, condition_policy='radar_style_v1', onset_readout_policy='phase_audio_v1')
     model = build_model(config, dataset.codec).eval()
     # Isolate the intervention from uncertainty in an untrained proposal head.
     with torch.inference_mode():
@@ -54,6 +55,20 @@ def check(root):
         future_difference = (model(alternate_audio)['logits'] - original).abs().max().item()
         assert future_difference > 1.e-7
         assert torch.isfinite(model.review_draft(song.points, song)['context']).all()
+        # Nonzero onset scores expose stale compact indices from the main loss.
+        training = collate_stream([dataset[0], dataset[0]])
+        edit_audio = model.encode_audio(training)
+        edit_audio['onset_scores'] = torch.randn_like(edit_audio['onset_scores'])
+        width = training['input_ids'].size(1)
+        indices = torch.tensor([next(r * width + p for r, p, _ in training['phase_queries_cpu'] if r == row)
+                                for row in (0, 1)])
+        context = dict(beats=torch.zeros(2, 1), mask=torch.ones(2, 1, dtype=torch.bool),
+                       context=torch.randn(2, 1, config.d_model))
+        full = model.decode(dict(training, levare_review=context), edit_audio, incremental=False)
+        editor, cache = model._edit_prefix(training, edit_audio, indices, context)
+        assert editor['input_ids'].size(1) < width
+        torch.testing.assert_close(model.decode(editor, cache, incremental=False),
+                                   full.flatten(0, 1)[indices], rtol=1.e-4, atol=1.e-5)
     print(json.dumps(dict(plan_intervention_max_logit_delta=difference,
                           future_audio_max_logit_delta=future_difference,
                           events=len(song.points), original_branch_restored=True)))

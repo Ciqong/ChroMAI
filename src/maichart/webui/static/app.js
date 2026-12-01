@@ -1180,6 +1180,16 @@ function composerV2TrainingView(task) {
       ['音频特征映射打开次数',show(n(metrics?.audio_banks,'bank_opens'),0)],
       ['保留音频映射（份 / GiB）',n(metrics?.audio_banks,'mapped_bytes')===null?'未记录':`${metrics.audio_banks.open_banks} / ${(metrics.audio_banks.mapped_bytes/1024**3).toFixed(2)}`],
       ['峰值张量显存 / GiB',n(metrics,'gpu_peak_bytes')===null?'未记录':(metrics.gpu_peak_bytes/1024**3).toFixed(2)]]]];
+  if (runtime.family === "levare_v1" || config.family === "levare_v1" || settings.model_family === "levare_v1") {
+    const peak = metrics?.levare_peak_batch;
+    if (metrics?.gpu_reserved_bytes != null) {
+      const rows = cards[cards.length - 1][1];
+      rows.push(['采样时张量 / PyTorch 预留（GiB）',
+        [metrics.gpu_allocated_bytes, metrics.gpu_reserved_bytes].map(v => (v / 1024 ** 3).toFixed(2)).join(' / ')]);
+      if (peak) rows.push(['出现张量峰值的批次',
+        `第 ${peak.epoch} 轮，第 ${peak.batch} 批 · ${peak.tokens} token · ${peak.edit ? '含补写练习' : '常规写谱'}${peak.preference_pairs ? ' · 含真人 A/B' : ''}${peak.gru_capture ? ' · 录制 GPU 指令' : ''}`]);
+    }
+  }
   if(config.intensity_policy==='rate_curve_v1' || metrics?.curve_loss!=null || complete?.validation_curve_loss!=null) {
     const errors=complete?.validation_curve_mae||[];
     cards.push(['疏密曲线学习',[

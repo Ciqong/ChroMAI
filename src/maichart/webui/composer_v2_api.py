@@ -332,6 +332,8 @@ def estimate_resources(handler, payload):
         precision = _choice(payload, 'precision', 'auto', ('auto', 'bf16', 'fp16', 'fp32'))
         requested = dict(
             requested_device=contract.get('device_type', device) if device == 'auto' else device,
+            preference_training=bool(payload.get('levare_preferences') or
+                                     (contract.get('levare') or {}).get('preference_identity')),
             requested_precision=contract.get('precision', precision) if precision == 'auto' else precision,
             batch=_integer(payload, 'batch_size', contract.get('batch_size', TRAIN_DEFAULTS['batch_size']), minimum=1),
             activation_checkpointing=_choice(payload, 'activation_checkpointing', 'auto', ('auto', 'off', 'on')),

@@ -27,6 +27,10 @@ def _nearest(beats, mask, query):
 class Levare(ComposerV2):
     def __init__(self, config, codec):
         super().__init__(config, codec)
+        for layer in self.decoder:
+            layer.local_attention.efficient_fp32_bias = True
+            if layer.song_attention is not None:
+                layer.song_attention.efficient_fp32_bias = True
         width = config.d_model
         self.levare_evidence = nn.Linear(MUSIC_DIM - 98, width)
         self.levare_repeat = nn.Linear(width, width, bias=False)
@@ -92,8 +96,17 @@ class Levare(ComposerV2):
         similarity = batch['levare_music_repeat_score'] * audible
         vectors = vectors + self.levare_repeat(vectors - repeated) * similarity[..., None]
         vectors = vectors + positions(batch['levare_music_seconds'], self.config.d_model)
+        edit_rows = batch.get('levare_edit_example', ())
+        heavy = (edit_rows and edit_rows[0]) or batch.get('levare_preferences') or batch.get('levare_preference_writer')
+        checkpoint_music = (heavy and self.training and torch.is_grad_enabled()
+                            and getattr(self, 'activation_checkpointing', False)
+                            and getattr(self, 'activation_checkpointing_scope', 'all') == 'decoder')
         for layer in self.song_blocks:
-            vectors = self._training_block(layer, vectors, mask)
+            if checkpoint_music:
+                from torch.utils.checkpoint import checkpoint
+                vectors = checkpoint(layer, vectors, mask, use_reentrant=False, preserve_rng_state=True)
+            else:
+                vectors = self._training_block(layer, vectors, mask)
         scores = self.levare_summary @ vectors.transpose(1, 2) / math.sqrt(self.config.d_model)
         global_music = scores.masked_fill(~mask[:, None], -1.e4).softmax(-1) @ vectors
         return vectors, global_music, hidden
@@ -243,6 +256,9 @@ class Levare(ComposerV2):
     def _draft_context(self, events, beats, valid, music, grid, music_mask):
         near = _nearest(grid, music_mask, beats)
         events = events + _gather(music, near) + positions(beats, events.shape[-1])
+        return self._encode_draft(events, valid)
+
+    def _encode_draft(self, events, valid):
         # Global summaries link distant passages; local bidirectional blocks
         # keep full-draft scoring linear in the number of chart events.
         length = events.shape[1]
@@ -305,11 +321,23 @@ class Levare(ComposerV2):
             removed = torch.where(edit_mask, segment, removed)
         retained = valid & ~removed
         order = (~retained).int().argsort(dim=1, stable=True)
-        ctx = self._draft_context(_gather(events, order), _gather(beats, order), _gather(retained, order),
-                                  plan['vectors'], batch['levare_music_beats'], plan['mask'])
-        read = self._read_edit(self.levare_mask_note.expand_as(events), beats,
-                               dict(context=ctx, beats=_gather(beats, order), mask=_gather(retained, order)))
         pad_ids = collect((labels * target_pad).float()).long().clamp(0, self.codec.vocab_size - 1)
+        # Compare genuine transitions with deliberately misplaced event material.
+        # These are weak labels, so only changed and supervised entries get a vote.
+        origin = torch.arange(count, device=ids.device)[None, :].expand_as(valid)
+        other = (origin + (valid.sum(1, keepdim=True) // 2).clamp_min(1)) % valid.sum(1, keepdim=True).clamp_min(1)
+        suspect = removed & _gather(eligible, other) & (_gather(pad_ids, other) != pad_ids)
+        trial = torch.where(suspect[..., None], _gather(events, other), events)
+        # Both views use the same beat and recording. Keep them in separate
+        # batch rows so review attention cannot reveal the removed notes.
+        near = _nearest(batch['levare_music_beats'], plan['mask'], beats)
+        sound = _gather(plan['vectors'], near)
+        timing = positions(beats, events.shape[-1])
+        retained_mask = _gather(retained, order)
+        views = torch.cat((_gather(events + sound + timing, order), trial + sound + timing))
+        ctx, scored = self._encode_draft(views, torch.cat((retained_mask, valid))).chunk(2)
+        review = dict(context=ctx, beats=_gather(beats, order), mask=retained_mask)
+        read = self._read_edit(self.levare_mask_note.expand_as(events), beats, review)
         edit = F.linear(read, self.token_weight(), self.output_bias)
         cost = F.cross_entropy(edit.transpose(1, 2).float(), pad_ids, reduction='none')
         mass = confidence * removed * retained.any(1, keepdim=True)
@@ -323,25 +351,47 @@ class Levare(ComposerV2):
             selected = (missing & labels.ne(-100) & weights.gt(0) & retained.any(1, keepdim=True))
             indices = selected.flatten().nonzero().flatten()
             if len(indices):
-                editor = dict(batch, loss_positions=indices, levare_review=dict(context=ctx,
-                    beats=_gather(beats, order), mask=_gather(retained, order)))
-                edit_logits = self.decode(editor, dict(cache), incremental=False)
+                editor, edit_cache = self._edit_prefix(batch, cache, indices, review)
+                edit_logits = self.decode(editor, edit_cache, incremental=False)
                 edit_labels = labels.flatten().index_select(0, indices)
                 event_weight = weights * batch.get('sample_weight', lengths.new_ones(len(ids)))[:, None]
                 edit_weight = event_weight.flatten().index_select(0, indices)
                 token_cost = F.cross_entropy(edit_logits.float(), edit_labels, reduction='none')
                 reconstruction = reconstruction + (edit_weight * token_cost).sum() / edit_weight.sum().clamp_min(1.)
-        # Compare genuine transitions with deliberately misplaced event material.
-        # These are weak labels, so only changed and supervised entries get a vote.
-        origin = torch.arange(count, device=ids.device)[None, :].expand_as(valid)
-        other = (origin + (valid.sum(1, keepdim=True) // 2).clamp_min(1)) % valid.sum(1, keepdim=True).clamp_min(1)
-        suspect = removed & _gather(eligible, other) & (_gather(pad_ids, other) != pad_ids)
-        trial = torch.where(suspect[..., None], _gather(events, other), events)
-        scored = self._draft_context(trial, beats, valid, plan['vectors'], batch['levare_music_beats'], plan['mask'])
         logits = self.levare_review_score(scored).squeeze(-1).float()
         cost = F.binary_cross_entropy_with_logits(logits, suspect.float(), reduction='none')
         known = eligible * confidence.clamp_max(1)
         return reconstruction + (cost * known).sum() / known.sum().clamp_min(1)
+
+    @staticmethod
+    def _edit_prefix(batch, cache, indices, review):
+        # A causal decoder has no path from later input tokens to a selected
+        # earlier logit. The complete retained draft stays visible in review.
+        width = batch['input_ids'].size(1)
+        selected = indices.tolist()
+        limit = 1 + max(i % width for i in selected)
+        editor = dict(batch, levare_review=review)
+        for name in ('input_ids', 'token_beats', 'token_mask', 'reference_evidence',
+                     'paired_music_features', 'hand_timeline', 'curve_left', 'curve_right',
+                     'curve_mix', 'curve_override_queries'):
+            if name in editor:
+                editor[name] = editor[name][:, :limit]
+        for name in ('tile_ids_cpu', 'local_tile_ids_cpu'):
+            if name in editor:
+                editor[name] = [row[:limit] for row in editor[name]]
+        editor['loss_positions'] = indices // width * limit + indices % width
+        # Phase queries must refer to this edit selection, not the main loss.
+        compact = {flat: n for n, flat in enumerate(selected)}
+        editor['loss_phase_queries'] = [(0, compact[r * width + p], tile)
+            for r, p, tile in batch.get('phase_queries_cpu', ()) if r * width + p in compact]
+        edit_cache = dict(cache)
+        if 'edit_input_features' in cache:
+            features = cache['edit_input_features']
+            edit_cache['edit_input_features'] = {} if limit != width else dict(features)
+            if 'disk' in features:
+                edit_cache['edit_input_features']['disk'] = tuple(
+                    v[:, :limit] if v is not None else None for v in features['disk'])
+        return editor, edit_cache
 
     def _embed_groups(self, groups):
         device = self.embedding.weight.device
@@ -377,9 +427,13 @@ class Levare(ComposerV2):
                     audio = self.encode_audio(sample)
                     logits = self.decode(sample, audio, incremental=False)
                     labels = sample['labels']
-                    costs = F.cross_entropy(logits.float().reshape(-1, self.codec.vocab_size),
-                                            labels.flatten(), ignore_index=-100, reduction='none')
                     weight = sample['token_weights'].flatten() * labels.flatten().ne(-100)
+                    labels = labels.flatten()
+                    if 'loss_positions' in sample:
+                        labels = labels.index_select(0, sample['loss_positions'])
+                        weight = weight.index_select(0, sample['loss_positions'])
+                    costs = F.cross_entropy(logits.float().reshape(-1, self.codec.vocab_size),
+                                            labels, ignore_index=-100, reduction='none')
                     likelihood.append(-(costs * weight).sum() / weight.sum().clamp_min(1))
             answer = pair['preferred']
             if answer in ('a', 'b'):

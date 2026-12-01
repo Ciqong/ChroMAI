@@ -112,7 +112,10 @@ def writer_batches(dataset, song, sources):
             cursor = prefix[-1].beat if prefix else Fraction(0)
             item = dataset.build_stream(candidate, points, cursor, target=selected,
                                         _prefix_end=len(prefix), training=True, reference_start=None)
-            batches[side] = collate_stream([item])
+            from maichart.composer_v2.train import _select_loss_positions
+            batch = collate_stream([item])
+            _select_loss_positions(batch)
+            batches[side] = batch
         except (ValueError, KeyError, OverflowError):
             # An authorized draft can use a component the training codec has
             # not seen in its earlier history. The draft judgment still applies.
