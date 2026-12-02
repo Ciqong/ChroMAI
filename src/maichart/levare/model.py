@@ -284,7 +284,8 @@ class Levare(ComposerV2):
         cache = super().encode_audio(batch)
         keys = batch.get('song_cache_key', ())
         seed = batch.get('intent_seed')
-        reusable = not self.training and not torch.is_grad_enabled() and len(keys) == 1 and seed is not None
+        reusable = (not self.training and not torch.is_grad_enabled() and len(keys)==1 and seed is not None
+                    and not batch.get('levare_preferences'))
         if 'curve_section_override' in batch and batch.get('curve_edit_key') is None:
             reusable = False
         key = None if not reusable else (keys[0], seed, tuple(batch['condition'][0].tolist()),
@@ -295,18 +296,23 @@ class Levare(ComposerV2):
             plan, hidden = self._levare_cache[key]
         else:
             music, summary, hidden = self._music(batch, hide=self.training)
-            if self.config.levare_action_selection and getattr(getattr(self, 'intensity', None), 'enhanced', False):
-                rates = cache['curve_rates'][..., 0].detach()
-                if 'curve_section_override' in batch:
-                    rates = rates.lerp(batch['curve_section_override'][..., 0], batch.get('intensity_strength', 1.))
-                batch = dict(batch, section_density=section_event_density(rates, batch['curve_widths'], batch))
-            plan = self._plan(batch, music, summary, seed)
+            if batch.get('levare_preferences'):
+                cache['preference_music_summary']=summary
+            plan = self._plan_recording(batch, music, summary, seed, cache)
             if reusable:
                 if len(self._levare_cache) >= 4:
                     self._levare_cache.clear()
                 self._levare_cache[key] = plan, hidden
         cache.update(levare_plan=plan, levare_hidden=hidden)
         return cache
+
+    def _plan_recording(self,batch,music,summary,seed,cache):
+        if self.config.levare_action_selection and getattr(getattr(self,'intensity',None),'enhanced',False):
+            rates=cache['curve_rates'][...,0].detach()
+            if 'curve_section_override' in batch:
+                rates=rates.lerp(batch['curve_section_override'][...,0],batch.get('intensity_strength',1.))
+            batch=dict(batch,section_density=section_event_density(rates,batch['curve_widths'],batch))
+        return self._plan(batch,music,summary,seed)
 
     def _read_edit(self, x, beats, context):
         # Use both neighboring retained events. Each is bidirectionally contextualized.
@@ -573,43 +579,82 @@ class Levare(ComposerV2):
         mass = batch['token_weights'][row, pos] * batch['sample_weight'][row]
         return ((.7 - margin).relu() * mass).sum() / mass.sum().clamp_min(1.)
 
-    def _preference_loss(self, pairs, plan):
+    def _preference_music(self, sample, cache, row):
+        # Reuse only chart-independent encoder outputs with their gradients.
+        # The main training plan may contain teacher actions or chart controls.
+        song=cache['song'][row:row+1,:sample['song_mask'].size(1)]
+        vectors=cache['levare_plan']['vectors'][row:row+1,:sample['levare_music_mask'].size(1)]
+        shared=dict(song=song,song_mask=sample['song_mask'],song_beats=sample['song_beats'],
+                    condition=self.condition_context(sample))
+        if hasattr(self,'intensity'):
+            shared['curve_rates'],shared['curve_context']=self.intensity.plan(song,sample,training=False)
+        shared['levare_plan']=self._plan_recording(sample,vectors,cache['preference_music_summary'][row:row+1],None,shared)
+        return shared
+
+    def _preference_local_audio(self, sample, shared):
+        audio = dict(shared)
+        audible = sample['condition'].new_ones((1,), dtype=torch.bool)
+        audio.update(self.encode_local_audio(sample, audible))
+        audio.update(self.encode_beat_features(sample))
+        if hasattr(self, 'local_writing'):
+            audio.update(self.local_writing.plan(shared['song'], sample))
+        return audio
+
+    def _draft_preference_score(self, side, cache, row):
+        # A reviewed deletion can leave one side empty. Use the recording
+        # summary so the reviewer can evaluate that rest.
+        if not side['ids']:
+            evidence = cache['preference_music_summary'][row].mean(0)
+        else:
+            device = self.embedding.weight.device
+            plan = cache['levare_plan']
+            beats = torch.tensor([side['beats']], device=device, dtype=torch.float32)
+            mask = torch.ones_like(beats, dtype=torch.bool)
+            changed = torch.tensor(side['changed'], device=device, dtype=torch.bool)
+            h = self._draft_context(self._embed_groups(side['ids']), beats, mask,
+                plan['vectors'][row:row+1], plan['music_beats'][row:row+1], plan['mask'][row:row+1])
+            evidence = h[0, changed].mean(0) if any(side['changed']) else h.mean((0, 1))
+        return self.levare_preference_score(evidence).squeeze(-1)
+
+    def _draft_likelihood(self, sample, audio):
+        logits = self.decode(sample, audio, incremental=False)
+        labels = sample['labels'].flatten()
+        weight = sample['token_weights'].flatten() * labels.ne(-100)
+        if 'loss_positions' in sample:
+            labels = labels.index_select(0, sample['loss_positions'])
+            weight = weight.index_select(0, sample['loss_positions'])
+        costs = F.cross_entropy(logits.float().reshape(-1, self.codec.vocab_size), labels,
+                                ignore_index=-100, reduction='none')
+        return -(costs * weight).sum() / weight.sum().clamp_min(1)
+
+    def _preference_loss(self, pairs, cache):
+        from maichart.composer_v2.train import _device_batch
+
         device = self.embedding.weight.device
         losses = []
         for pair in pairs:
-            row = pair['row']
+            row, answer = pair['row'], pair['preferred']
+            sides = (pair['a'], pair['b'])
             quality, likelihood = [], []
-            for side in (pair['a'], pair['b']):
-                # A reviewed deletion can leave one side empty. The recording
-                # representation anchors a rest without inventing an event.
-                if side['ids']:
-                    beats = torch.tensor([side['beats']], device=device, dtype=torch.float32)
-                    mask = torch.ones_like(beats, dtype=torch.bool)
-                    changed = torch.tensor(side['changed'], device=device, dtype=torch.bool)
-                    h = self._draft_context(self._embed_groups(side['ids']), beats, mask,
-                        plan['vectors'][row:row+1], plan['music_beats'][row:row+1], plan['mask'][row:row+1])
-                    evidence = h[0, changed].mean(0) if any(side['changed']) else h.mean((0, 1))
-                else:
-                    evidence = plan['global_music'][row].mean(0)
-                quality.append(self.levare_preference_score(evidence).squeeze(-1))
-                sample = side.get('writer_batch')
-                if sample is not None:
-                    sample = {k: v.to(device) if torch.is_tensor(v) else v for k, v in sample.items()}
-                    sample['levare_preference_writer'] = True
-                    # Ordinary causal event likelihood; the losing or preferred
-                    # future never enters the inputs of the competing version.
-                    audio = self.encode_audio(sample)
-                    logits = self.decode(sample, audio, incremental=False)
-                    labels = sample['labels']
-                    weight = sample['token_weights'].flatten() * labels.flatten().ne(-100)
-                    labels = labels.flatten()
-                    if 'loss_positions' in sample:
-                        labels = labels.index_select(0, sample['loss_positions'])
-                        weight = weight.index_select(0, sample['loss_positions'])
-                    costs = F.cross_entropy(logits.float().reshape(-1, self.codec.vocab_size),
-                                            labels, ignore_index=-100, reduction='none')
-                    likelihood.append(-(costs * weight).sum() / weight.sum().clamp_min(1))
-            answer = pair['preferred']
+            samples = [side.get('writer_batch') for side in sides]
+            if answer=='both_bad' or (answer!='both_good' and None in samples):
+                samples = [None, None]
+            samples = [dict(_device_batch(sample, device), levare_preference_writer=True)
+                       if sample is not None else None for sample in samples]
+            first = next((sample for sample in samples if sample is not None), None)
+            shared = self._preference_music(first, cache, row) if first is not None else None
+            same_tiles = (all(sample is not None for sample in samples) and 'preference_anchors' in first
+                          and samples[0]['preference_anchors']==samples[1].get('preference_anchors'))
+            common_local = self._preference_local_audio(first, shared) if same_tiles else None
+            for side, sample in zip(sides, samples):
+                # Both sides start from the same random state, independently of
+                # their display order. Dropout and gradient checkpointing stay active.
+                with torch.random.fork_rng(devices=[] if device.type=='cpu' else [device.index],
+                                           device_type=device.type if device.type!='cpu' else 'cuda'):
+                    quality.append(self._draft_preference_score(side, cache, row))
+                    if sample is not None:
+                        audio = dict(common_local) if same_tiles else self._preference_local_audio(sample, shared)
+                        likelihood.append(self._draft_likelihood(sample, audio))
             if answer in ('a', 'b'):
                 sign = 1 if answer == 'a' else -1
                 loss = F.softplus(-sign * (quality[0] - quality[1]))
@@ -646,7 +691,7 @@ class Levare(ComposerV2):
         if self.training and self.config.levare_action_grounding and batch.get('levare_writer_pairs'):
             result['levare_writer_pair_loss'] = self._writer_pair_loss(batch, cache, batch['levare_writer_pairs'])
         if batch.get('levare_preferences'):
-            result['levare_preference_loss'] = self._preference_loss(batch['levare_preferences'], plan)
+            result['levare_preference_loss'] = self._preference_loss(batch['levare_preferences'], cache)
         result['levare_editor_loss'] = self._draft_training(batch, plan, cache)
         mask = cache['levare_hidden']
         weights = batch.get('sample_weight', plan['vectors'].new_ones(len(mask)))

@@ -503,7 +503,7 @@ class StreamDataset(ComposerV2Dataset):
         return result
     def build_stream(self,song,points,cursor,*,target=(),ended=False,training=False,
                      reference_start=_SELECT_REFERENCE,_prefix_end=None,context_recent_beats=None,
-                     _reference_index=None,history_exclude=(),_track_intent_overlap=False):
+                     _reference_index=None,history_exclude=(),_track_intent_overlap=False,curve_teacher=True):
         cursor=Fraction(cursor);boundary=max(Fraction(0),cursor-self.history_beats)
         levare = getattr(self, 'levare_stream', False)
         levare_reference = levare and reference_start is _SELECT_REFERENCE and not history_exclude
@@ -767,7 +767,7 @@ class StreamDataset(ComposerV2Dataset):
             song_mask=torch.ones(len(summary['times_sec']),dtype=torch.bool),start_beat=Fraction(0),cursor=cursor,
             song_id=song.song_id,reference_start=reference_start,pad_id=self.codec.pad_id,
             song_cache_key=song.stream_cache_key or _song_cache_key(song),
-            curve_teacher_allowed=shortened_ids is None)
+            curve_teacher_allowed=curve_teacher and shortened_ids is None)
         if shortened_ids is not None:
             for field in ('condition', 'condition_known'):
                 out[field] = out[field].clone()
@@ -806,7 +806,7 @@ class StreamDataset(ComposerV2Dataset):
             out['phase_queries_cpu'] = query_rows(ids, out['tile_ids'], self.codec.ids['[PHASE]'])
         if getattr(self,'intensity_policy','off')!='off':
             from .intensity import add_item
-            add_item(out,song,clocks,training=training,policy=self.intensity_policy)
+            add_item(out,song,clocks,training=training and curve_teacher,policy=self.intensity_policy)
         if self._paired_music():
             from .music_evidence import paired_music_features,entry_preview
             profile=self._profile(song)

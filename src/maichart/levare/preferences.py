@@ -1,5 +1,4 @@
 """Explicitly authorized human comparisons saved by the generation workbench."""
-from dataclasses import replace
 from fractions import Fraction
 from functools import lru_cache
 import hashlib
@@ -7,7 +6,8 @@ import json
 import math
 from pathlib import Path
 
-from maichart.composer_v2.data import _beats_at_seconds
+from maichart.composer_v2.data import ComposerV2Song, _beats_at_seconds
+from maichart.composer_v2.conditions import resolve_condition
 from maichart.event_timing import EventTempo, _parse_event_metadata
 from maichart.generation.sustain_state import SustainStateIndex
 from maichart.maidata import decode_text_with_encoding, parse_maidata_metadata
@@ -17,7 +17,7 @@ from maichart.training.event_dataset import numeric_level
 from maichart.training.quality_annotations import audio_sha256, hash_chart
 
 
-POLICY = 'levare_candidate_feedback_v2'
+POLICY = 'levare_candidate_feedback_v3'
 SCHEMA = 'composer-v2-candidate-feedback-v1'
 MAX_EVENTS_PER_SIDE = 4096
 MAX_WRITER_GROUPS = 4
@@ -86,7 +86,8 @@ def writer_batches(dataset, song, sources):
 
     batches = {}
     tempo = tuple(EventTempo(beat, bpm) for beat, bpm in zip(song.clock.beats, song.clock.bpms))
-    for side, value in sources.items():
+    for side in ('a','b'):
+        value=sources.get(side)
         if value is None:
             batches[side] = None
             continue
@@ -103,18 +104,29 @@ def writer_batches(dataset, song, sources):
             if not selected:
                 batches[side] = None
                 continue
-            # A fresh candidate sustain index covers exactly the candidate's
-            # committed prefix. The manifest human chart is never consulted.
+            # Only the recording and its clock belong to both drafts. A fresh
+            # song view owns all chart-derived indices and caches by default.
             points = (*prefix, *selected)
             state = SustainStateIndex(prefix, tempo, song.clock.seconds[0]) if prefix else None
-            candidate = replace(song, points=points, point_beats=[point.beat for point in points],
-                                sustain=state, quality=None)
+            level=sources.get('level',song.level)
+            condition, known=resolve_condition(level, policy=getattr(dataset,'condition_policy','level_only_v1'),
+                                               max_level=max(15.,dataset.max_condition_level))
+            candidate = ComposerV2Song(song.song_id,song.source_path,song.audio_path,song.difficulty,level,
+                points,song.clock,song.end_beat,condition,condition_known=known,audio=song.audio,
+                summary=song.summary,stream_cache_key=song.stream_cache_key,sustain=state,
+                point_beats=[point.beat for point in points])
             cursor = prefix[-1].beat if prefix else Fraction(0)
             item = dataset.build_stream(candidate, points, cursor, target=selected,
-                                        _prefix_end=len(prefix), training=True, reference_start=None)
+                                        _prefix_end=len(prefix), training=True, curve_teacher=False, reference_start=None)
             from maichart.composer_v2.train import _select_loss_positions
             batch = collate_stream([item])
+            batch['preference_anchors']=tuple(item['anchors'])
             _select_loss_positions(batch)
+            # The main batch has already encoded the recording. Don't pin and
+            # transfer three copies of its full MERT and spectrogram tensors.
+            for key in ('song_audio','song_semantic','song_semantic_mask','song_detail',
+                        'levare_music_semantic','levare_music_semantic_mask'):
+                batch.pop(key,None)
             batches[side] = batch
         except (ValueError, KeyError, OverflowError):
             # An authorized draft can use a component the training codec has
@@ -214,6 +226,8 @@ def load_preferences(path, songs, owners, codec):
 
             accepted[song_index] = dict(a=package(left_rows, right_identity), b=package(right_rows, left_identity),
                                         preferred=preferred, weight=1.)
+            if preferred=='both_bad':
+                continue
             left_clock = TempoClock(left[0].tempo_changes, left[0].audio_first)
             right_clock = TempoClock(right[0].tempo_changes, right[0].audio_first)
             if abs(left_clock.seconds[0] - right_clock.seconds[0]) > 1.e-9:
@@ -233,7 +247,7 @@ def load_preferences(path, songs, owners, codec):
             left_source = _writer_targets(left[0], left_rows, right_identity, song, anchors[first], stop)
             right_source = _writer_targets(right[0], right_rows, left_identity, song, anchors[first], stop)
             if left_source is not None and right_source is not None:
-                writer_sources[song_index] = dict(a=left_source, b=right_source)
+                writer_sources[song_index] = dict(a=left_source, b=right_source, level=left[1])
         except (OSError, ValueError, KeyError, StopIteration, TypeError, OverflowError) as exc:
             reason = str(exc)
             if not reason.isascii() or not reason.replace('_', '').isalpha():
