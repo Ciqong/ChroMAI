@@ -4,7 +4,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from .data import ACTION_ROLES, HOLD, LIFT, MAX_CHANGES, SLIDE
-from .sections import PROFILE, SectionIntent
+from .sections import PROFILE, SectionIntent, anchor_profile
 
 
 class ActionSelector(nn.Module):
@@ -37,6 +37,8 @@ class ActionSelector(nn.Module):
         # same sound pointing forward has a different compositional meaning.
         counterpart = states.gather(1, matches[..., None].expand_as(states))
         profile = self.sections(states, batch)
+        if 'section_density' in batch:
+            profile = anchor_profile(profile, batch['section_density'])
         cues = torch.cat((states, states - previous, (following - states) * has_next[..., None],
                           (states - counterpart) * score[..., None],
                           batch['levare_music'][..., 96:], past[..., None], (score * past)[..., None], profile), -1)

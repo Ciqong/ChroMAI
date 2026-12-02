@@ -96,6 +96,7 @@ def inspect_payload(payload):
     if not isinstance(config,dict): errors.append("缺少模型配置")
     training = payload.get('training_contract')
     saved_training = training if isinstance(training, dict) else {}
+    from .intensity import POLICIES as CURVE_POLICIES
     model_fields = config if isinstance(config, dict) else {}
     if model_fields.get('family', FAMILY) != family:
         errors.append('模型权重与配置的模型族不一致')
@@ -211,9 +212,8 @@ def inspect_payload(payload):
             value=config.get(key,2)
             if not isinstance(value,int) or isinstance(value,bool) or value<1:
                 errors.append('Invalid encoder depth: '+key)
-        from .intensity import POLICY as CURVE_POLICY
         curve_policy=config.get('intensity_policy','off')
-        if curve_policy not in ('off',CURVE_POLICY) or (curve_policy!='off' and config.get('sequence_policy')!='continuous_events_v1'):
+        if curve_policy not in ('off',*CURVE_POLICIES) or (curve_policy!='off' and config.get('sequence_policy')!='continuous_events_v1'):
             errors.append('强度曲线配置与连续事件合同不匹配')
         from .onset_policy import POLICY as ONSET_POLICY
         onset_policy = config.get('onset_readout_policy','off')
@@ -278,7 +278,7 @@ def inspect_payload(payload):
             levare_review=family == 'levare_v1', phrase_intent=family == 'levare_v1' or intent == intent_policy.POLICY,
             local_writing_condition=future_policy in AUDIO_WRITING_POLICIES,
             motion_and_entry_condition=future_policy in MOTION_WRITING_POLICIES,
-            intensity_curve=model_fields.get('intensity_policy','off')=='rate_curve_v1',
+            intensity_curve=model_fields.get('intensity_policy','off') in CURVE_POLICIES,
             onset_readout=model_fields.get('onset_readout_policy','off')=='phase_audio_v1',
             rhythm_structure=model_fields.get('structure_policy','off')!='off',
             music_context=model_fields.get('music_context_policy','off')!='off',

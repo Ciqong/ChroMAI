@@ -35,6 +35,28 @@ def acoustic_sections(mel):
 PROFILE = ('events', 'sustained_heads', 'chords', 'sweep_starts', 'turns')
 
 
+def section_event_density(rates, widths, batch):
+    """Integrate one-second rates across the actual acoustic section boundaries."""
+    grid = batch['levare_music_seconds']
+    valid = batch['levare_music_mask']
+    ids = batch['levare_music_section']
+    duration = widths.sum(1, keepdim=True)
+    time = torch.where(valid, grid.clamp_min(0).minimum(duration), duration)
+    time = torch.cat((torch.zeros_like(time[:, :1]), time[:, 1:], duration), 1)
+    step = widths.amax(1, keepdim=True).clamp_min(1.)
+    cell = (time/step).long().clamp_max(rates.size(1)-1)
+    integral = F.pad((rates*widths).cumsum(1), (1, 0))
+    mass = integral.gather(1, cell) + (time-cell*step)*rates.gather(1, cell)
+    counts = torch.zeros_like(grid).scatter_add(1, ids, mass.diff(dim=1))
+    seconds = torch.zeros_like(grid).scatter_add(1, ids, time.diff(dim=1))
+    return (counts/seconds.clamp_min(1e-6)).gather(1, ids).clamp_min(0).log1p()
+
+
+def anchor_profile(profile, density):
+    # All four action fields count a subset of the onset groups.
+    return torch.cat((density[..., None], profile[..., 1:].minimum(density[..., None])), -1)
+
+
 class SectionIntent(nn.Module):
     def __init__(self):
         super().__init__()

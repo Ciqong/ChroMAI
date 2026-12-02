@@ -147,6 +147,8 @@ def configure_trainable_parameters(model, scope):
                                 path[2] == 'norms' and path[3] in ('1', '2')))
         music_projection = path[0] in ('paired_music', 'entry_preview', 'future_configuration_head', 'local_writing',
                                        'spatial_history', 'intent','hand_plan','hand_memory')
+        if path[0]=='intensity' and model.intensity.enhanced:
+            music_projection=True
         if getattr(getattr(model, 'config', None), 'family', None) == 'levare_v1':
             music_projection |= path[0].startswith('levare_')
         if scope in ('intent_only', 'levare_selection'):
@@ -396,6 +398,7 @@ def _validate(model,loader,device,precision,maximum):
     model.validation_nonphase_time_loss=None
     model.validation_curve_loss=None
     model.validation_curve_mae=None
+    model.validation_curve_extremes=None
     model.validation_future_configuration_loss=None
     model.validation_slide_geometry_loss=None
     model.validation_spatial_effect=None
@@ -418,6 +421,7 @@ def _validate(model,loader,device,precision,maximum):
         from .spatial_metrics import SpatialValidation
         spatial=SpatialValidation(model,min(len(loader),maximum) if maximum else len(loader))
     curve_error=torch.zeros(2,device=device);curve_exposure=torch.zeros(2,device=device)
+    extremes=torch.zeros((2,2),device=device)
     with torch.inference_mode():
         for index,batch in _batches(loader):
             if maximum and index>=maximum:break
@@ -473,6 +477,14 @@ def _validate(model,loader,device,precision,maximum):
                 quality=batch.get('curve_quality_weights',torch.ones_like(batch['curve_counts'])).float()
                 sample_quality=batch.get('sample_weight',torch.ones(widths.size(0),device=device)).float()
                 exposure=widths[...,None]*quality*sample_quality[:,None,None]
+                if model.intensity.enhanced:
+                    truth=batch['curve_counts'][...,0]/widths.clamp_min(1e-6)
+                    weight=exposure[...,0]*(widths>=.99)
+                    typical=(truth*weight).sum(1,keepdim=True)/weight.sum(1,keepdim=True).clamp_min(1e-6)
+                    masks=torch.stack(((truth>0)&(truth>=1.5*typical),truth==0))*weight
+                    error=(output['curve_rates'][...,0]-truth).abs()
+                    extremes[0]+=(error*masks).sum((1,2))
+                    extremes[1]+=masks.sum((1,2))
                 curve_error+=((output['curve_rates']-batch['curve_counts']/widths[...,None].clamp_min(1e-6)).abs()*exposure).sum((0,1))
                 curve_exposure+=exposure.sum((0,1))
             phase_numerator+=metrics["phase_loss"]*max(1.,phase_mass);phase_mass_sum+=phase_mass
@@ -510,6 +522,9 @@ def _validate(model,loader,device,precision,maximum):
         model.validation_curve_loss=float(curve_numerator)/max(1.,mass_sum)
         values=(curve_error/curve_exposure.clamp_min(1e-6)).cpu().tolist()
         model.validation_curve_mae=[value if exposure>0 else None for value,exposure in zip(values,curve_exposure.cpu().tolist())]
+        if model.intensity.enhanced:
+            errors,seconds=extremes.tolist()
+            model.validation_curve_extremes=[e/s if s>0 else None for e,s in zip(errors,seconds)]
     model.train()
     return result
 
@@ -1161,7 +1176,8 @@ def _train(args):
                 expected_missing.update(missing_structure)
             if curve_migration:
                 if args.intensity_policy!='off':
-                    expected_missing.update(k for k in model.state_dict() if k.startswith('intensity.'))
+                    if parent_config['intensity_policy']=='off':
+                        expected_missing.update(k for k in model.state_dict() if k.startswith('intensity.'))
                 else:parent_state={k:v for k,v in parent_state.items() if not k.startswith('intensity.')}
             if future_migration:
                 from .local_writing import migrate_state, validate_migration_source
@@ -1559,6 +1575,7 @@ def _train(args):
                          validation_nonphase_time_loss=model.validation_nonphase_time_loss,
                          validation_phase_loss=model.validation_phase_loss,
                          validation_curve_loss=model.validation_curve_loss,
+                         validation_curve_extremes=model.validation_curve_extremes,
                          validation_future_configuration_loss=model.validation_future_configuration_loss,
                          **getattr(model,'validation_intent_metrics',{}),
                          **({'validation_slide_geometry_loss': model.validation_slide_geometry_loss,
@@ -1603,6 +1620,7 @@ def _train(args):
                 validation_phase_loss=getattr(model,"validation_phase_loss",None),
                 validation_curve_loss=getattr(model,'validation_curve_loss',None),
                 validation_curve_mae=getattr(model,'validation_curve_mae',None),
+                validation_curve_extremes=getattr(model,'validation_curve_extremes',None),
                 validation_future_configuration_loss=getattr(model,'validation_future_configuration_loss',None),
                 **getattr(model,'validation_intent_metrics',{}),
                 **({'validation_slide_geometry_loss': model.validation_slide_geometry_loss,

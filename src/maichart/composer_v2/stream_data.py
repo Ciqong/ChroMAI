@@ -806,7 +806,7 @@ class StreamDataset(ComposerV2Dataset):
             out['phase_queries_cpu'] = query_rows(ids, out['tile_ids'], self.codec.ids['[PHASE]'])
         if getattr(self,'intensity_policy','off')!='off':
             from .intensity import add_item
-            add_item(out,song,clocks,training=training)
+            add_item(out,song,clocks,training=training,policy=self.intensity_policy)
         if self._paired_music():
             from .music_evidence import paired_music_features,entry_preview
             profile=self._profile(song)

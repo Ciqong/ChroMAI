@@ -83,8 +83,8 @@ class ComposerV2Config:
         if (type(self.local_audio_block_beats) is not int or self.local_audio_block_beats not in (1, 2)
                 or (self.local_audio_block_beats != 1 and self.sequence_policy != 'continuous_events_v1')):
             raise ValueError('Two-beat audio sharing requires continuous events')
-        from .intensity import POLICY as CURVE_POLICY
-        if self.intensity_policy not in ('off',CURVE_POLICY) or (self.intensity_policy!='off' and self.sequence_policy!='continuous_events_v1'):
+        from .intensity import POLICIES as CURVE_POLICIES
+        if self.intensity_policy not in ('off',*CURVE_POLICIES) or (self.intensity_policy!='off' and self.sequence_policy!='continuous_events_v1'):
             raise ValueError('Intensity curves require continuous events')
         if self.d_model%self.nhead or min(self.d_model,self.layers,self.nhead,self.dim_feedforward,self.window_beats,self.max_tokens)<1:
             raise ValueError('Invalid Composer v2 dimensions')
@@ -514,7 +514,7 @@ class ComposerV2(nn.Module):
                 t in ('[AT]','[END_EVENT]','[TGT]') or t.startswith('NUM:') for t in codec.tokens]),persistent=False)
         if c.intensity_policy!='off':
             from .intensity import IntensityContext
-            with torch.random.fork_rng(devices=[]):self.intensity=IntensityContext(d)
+            with torch.random.fork_rng(devices=[]):self.intensity=IntensityContext(d,c.intensity_policy)
         self.register_buffer('phase_targets',torch.tensor([t.startswith('F:') for t in codec.tokens]),persistent=False)
         self.register_buffer('time_tokens',torch.tensor([t.startswith(('T:','F:')) or t in ('[AT]','[PHASE]','[TIME_EXT]','[TIME_END]','[EOS]') or t.startswith('NUM:') for t in codec.tokens]),persistent=False)
         if c.onset_readout_policy != 'off':
@@ -960,7 +960,7 @@ class ComposerV2(nn.Module):
         auxiliary=loss.new_zeros(())
         if 'curve_rates' in output:
             from .intensity import curve_loss,AUX_WEIGHT
-            auxiliary=curve_loss(output['curve_rates'],batch)
+            auxiliary=curve_loss(output['curve_rates'],batch,enhanced=self.intensity.enhanced)
             objective=loss+AUX_WEIGHT*auxiliary
         else:objective=loss
         future_loss=loss.new_zeros(())

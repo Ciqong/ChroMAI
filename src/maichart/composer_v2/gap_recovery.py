@@ -10,6 +10,7 @@ class MusicGapRecovery:
         self.clock = song.clock
         self.duration = song.audio.duration_sec
         self.corrections = []
+        self.curve = None
         # Half-second bins must contain both audible energy and changes in the
         # spectrum. A held tone, a fade to silence or isolated clicks can rest.
         mel = song.audio.mel
@@ -30,6 +31,19 @@ class MusicGapRecovery:
         self.runs = [run for run in runs if run[1] - run[0] >= 2.25]
         self.ends = [end for _, end in self.runs]
 
+    def set_curve(self, profile):
+        points = profile['points']
+        times = np.asarray([0., *(p['time_sec'] for p in points), self.duration])
+        rates = np.asarray([points[0]['event_rate'], *(p['event_rate'] for p in points), points[-1]['event_rate']])
+        integral = np.r_[0., np.cumsum(np.diff(times)*(rates[1:]+rates[:-1])*.5)]
+        self.curve = times, rates, integral
+
+    def _expected_onsets(self, second):
+        times, rates, integral = self.curve
+        i = min(len(times)-2, bisect_right(times, second)-1)
+        rate = np.interp(second, times, rates)
+        return integral[i] + (second-times[i])*(rates[i]+rate)*.5
+
     def _beat(self, second):
         i = max(0, bisect_right(self.clock.seconds, second) - 1)
         return self.clock.beats[i] + Fraction(str((second - self.clock.seconds[i]) * self.clock.bpms[i] / 60.))
@@ -47,6 +61,14 @@ class MusicGapRecovery:
             left, right = self.runs[i]
             start = max(covered, left)
             deadline = start + span
+            if self.curve is not None:
+                # Audible music can still be an authored rest. Look further
+                # into this run if the predicted density picks up again.
+                while deadline < stop and deadline <= right and deadline < self.duration - 2.:
+                    if self._expected_onsets(deadline) - self._expected_onsets(start) >= 1.:
+                        break
+                    start += .5
+                    deadline = start + span
             if deadline >= stop:
                 break
             if deadline <= right and deadline < self.duration - 2.:

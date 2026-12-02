@@ -1131,7 +1131,8 @@ def start_curve(handler,payload,*,runtime):
     checked=_inspect_for_family(checkpoint, family)
     if not checked.get('valid'):
         raise ValueError(checked.get('error') or '强度曲线检查点不可用')
-    if (checked.get('model_config') or {}).get('intensity_policy','off')!='rate_curve_v1':
+    from maichart.composer_v2.intensity import POLICIES as CURVE_POLICIES
+    if (checked.get('model_config') or {}).get('intensity_policy','off') not in CURVE_POLICIES:
         raise ValueError('此检查点尚未训练新版强度曲线；请从头训练或在新目录微调开启')
     audio=_path(payload.get('audio'),'audio',exists=True)
     import uuid

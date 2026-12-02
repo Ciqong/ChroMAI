@@ -1221,12 +1221,14 @@ function composerV2TrainingView(task) {
         ['计算与等待（秒 / 批）',show(compute,3)]]]);
     }
   }
-  if(config.intensity_policy==='rate_curve_v1' || metrics?.curve_loss!=null || complete?.validation_curve_loss!=null) {
+  if(['rate_curve_v1','rate_curve_enhanced_v1'].includes(config.intensity_policy) || metrics?.curve_loss!=null || complete?.validation_curve_loss!=null) {
     const errors=complete?.validation_curve_mae||[];
+    const extremes=complete?.validation_curve_extremes||metrics?.validation_curve_extremes;
     cards.push(['疏密曲线学习',[
       ['曲线训练 loss',show(n(metrics,'curve_loss'))],['反向传播总目标',show(n(metrics,'objective_loss'))],
       ['曲线验证 loss',show(n(complete,'validation_curve_loss'))],
-      ['出音频率平均误差（次/秒）',show(errors[0])],['同拍额外物量平均误差（个/秒）',show(errors[1])]]]);
+      ['出音频率平均误差（次/秒）',show(errors[0])],['同拍额外物量平均误差（个/秒）',show(errors[1])],
+      ...(extremes ? [['密段平均误差（组/秒）',show(extremes[0])],['零落音段预测（组/秒）',show(extremes[1])]] : [])]]);
   }
   if(['ordered_future_v1','audio_writing_v2','audio_writing_v3','audio_grid_v4','audio_writing_v4'].includes(runtime.future_configuration_policy ?? config.future_configuration_policy)) {
     const rows=[

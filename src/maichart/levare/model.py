@@ -10,6 +10,7 @@ from maichart.composer_v2.model import ComposerV2, positions
 from .data import ACTION_ROLES, LIFT, MUSIC_DIM, RELATION_DIM, MAX_CHANGES, audio_evidence
 from .training_gru import TrainingGRU
 from .selection import ActionSelector, choose_actions
+from .sections import anchor_profile, section_event_density
 
 
 def _gather(values, indices):
@@ -269,6 +270,8 @@ class Levare(ComposerV2):
             if self.training and 'levare_section_target' in batch and 'levare_plan_actions' in batch:
                 demonstrated = guide & batch['levare_section_observed']
                 execution = torch.where(demonstrated[..., None], batch['levare_section_target'], execution)
+                if 'section_density' in batch:
+                    execution = anchor_profile(execution, batch['section_density'])
             typical = (execution * mask[..., None]).sum(1, keepdim=True) / mask.sum(1)[:, None, None].clamp_min(1)
             plan['section_instruction'] = self.levare_selector.write_section(execution - typical)
         if not self.training:
@@ -282,12 +285,21 @@ class Levare(ComposerV2):
         keys = batch.get('song_cache_key', ())
         seed = batch.get('intent_seed')
         reusable = not self.training and not torch.is_grad_enabled() and len(keys) == 1 and seed is not None
+        if 'curve_section_override' in batch and batch.get('curve_edit_key') is None:
+            reusable = False
         key = None if not reusable else (keys[0], seed, tuple(batch['condition'][0].tolist()),
                tuple(batch['condition_known'][0].tolist()) if 'condition_known' in batch else ())
+        if reusable and 'curve_section_override' in batch:
+            key += (batch['curve_edit_key'], batch.get('intensity_strength', 1.))
         if reusable and key in self._levare_cache:
             plan, hidden = self._levare_cache[key]
         else:
             music, summary, hidden = self._music(batch, hide=self.training)
+            if self.config.levare_action_selection and getattr(getattr(self, 'intensity', None), 'enhanced', False):
+                rates = cache['curve_rates'][..., 0].detach()
+                if 'curve_section_override' in batch:
+                    rates = rates.lerp(batch['curve_section_override'][..., 0], batch.get('intensity_strength', 1.))
+                batch = dict(batch, section_density=section_event_density(rates, batch['curve_widths'], batch))
             plan = self._plan(batch, music, summary, seed)
             if reusable:
                 if len(self._levare_cache) >= 4:

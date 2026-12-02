@@ -144,6 +144,8 @@ class EventSampler(WindowSampler):
         self.batch['onset_strength'] = effective_strength(getattr(args,'onset_strength',None),
             getattr(model.config,'onset_readout_policy','off'))
         self.batch['intensity_strength']=getattr(args,'intensity_strength',1.)
+        if 'curve_section_override' in self.batch:
+            self.batch['curve_edit_key']=song.descriptor_cache.get('curve_edit_key')
         if hasattr(model,'hand_memory'):
             self.batch['use_hand_feedback']=not getattr(args,'no_hand_memory_feedback',False)
         if intent_options is not None:
@@ -153,7 +155,7 @@ class EventSampler(WindowSampler):
             intent_options['intent_plan'] = self.cache.get('intent_plan')
         if getattr(model.config,'intensity_policy','off')!='off' and not hasattr(dataset,'intensity_profile'):
             from .intensity import serialize,blend_profile
-            dataset.intensity_profile=blend_profile(serialize(self.cache['curve_context'][0].expm1(),song),
+            dataset.intensity_profile=blend_profile(serialize(self.cache['curve_context'][0].expm1(),song,dataset.intensity_policy),
                 getattr(song,'intensity_input_profile',None),self.batch['intensity_strength'])
         self.retry_stats={};self._retry_scope=None
         self._fixed_retry_scope=None;self._fixed_retry_tree=None;self._retry_offset=0
@@ -488,7 +490,7 @@ class EventSampler(WindowSampler):
         result={}
         if getattr(self.dataset,'intensity_policy','off')!='off':
             from .intensity import query_indices
-            result.update({k:v[None].to(self.device) for k,v in query_indices(self.song,clocks[start:]).items()})
+            result.update({k:v[None].to(self.device) for k,v in query_indices(self.song,clocks[start:],self.dataset.intensity_policy).items()})
         boundary=max(start,len(self.prefix))
         if self.dataset._evidence_v2():
             from .rhythm_structure import local_evidence
@@ -826,8 +828,12 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
     dataset.spatial_policy=getattr(config,'spatial_policy','off')
     if getattr(args,'intensity_curve',None):
         from .intensity import profile_rates
-        profile=json.loads(Path(args.intensity_curve).read_text(encoding='utf-8'))
-        profile_rates(profile,song)  # Validate source identity and numeric contract once.
+        raw_profile=Path(args.intensity_curve).read_bytes()
+        profile=json.loads(raw_profile.decode('utf-8'))
+        edited_rates=profile_rates(profile,song,dataset.intensity_policy)
+        if getattr(getattr(model,'intensity',None),'enhanced',False):
+            song.descriptor_cache['edited_section_rates']=edited_rates
+            song.descriptor_cache['curve_edit_key']=hashlib.sha256(raw_profile).hexdigest()
         song.intensity_input_profile=profile
     dataset.reference_augmentation=False;dataset.refresh_events=config.refresh_events
     requested_selection=getattr(args,'reference_selection','auto') or 'auto'
@@ -892,6 +898,8 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
         if omissions:
             options['history_exclude']=omissions
         value=EventSampler(model,dataset,song,history,device,rng if trial_rng is None else trial_rng,args,**options)
+        if gap_recovery is not None and gap_recovery.curve is None and getattr(getattr(model,'intensity',None),'enhanced',False):
+            gap_recovery.set_curve(dataset.intensity_profile)
         value.gap_recovery = gap_recovery
         if event_rank_policy=='music_plan_v1' and (args.candidates>1 or getattr(args,'self_refine','off')!='off'
                                                  or enable_configuration_recovery):
