@@ -43,6 +43,16 @@ class RejectedEventTree:
     def cached(self,prefix):
         path=self._path(prefix)
         return None if path is None else path[-1].logits
+    def forced(self,prefix,token,temperature,condition):
+        """A one-choice node carries probability one without a decoder query."""
+        path=self._path(prefix,True);node=path[-1]
+        choices=(token,)
+        if node.choices!=choices or node.temperature!=temperature:
+            node.choices=choices;node.temperature=temperature
+            for ancestor in path:ancestor.survival=None
+        child=node.children.get(token)
+        if condition and child is not None and child.has_blocked and not math.isfinite(self._survival(child,temperature)):
+            raise RetrySpaceExhausted('No untried complete event remains in this retry subtree')
     def remember(self,prefix,choices,logits,*,temperature=None,guided_logits=None):
         path=self._path(prefix,True);node=path[-1]
         choices=tuple(sorted(set(choices)))
@@ -60,12 +70,12 @@ class RejectedEventTree:
             # Fixed-count alternative proposals can omit a terminal model
             # query. They enter the physical memo but are conditioned out only
             # once the free-event sampler has evaluated their complete path.
-            if node.logits is None or token not in node.choices:return False
+            if token not in node.choices:return False
             node=node.children.setdefault(token,_Node());path.append(node)
         if node.blocked:return False
         node.blocked=True;self.rejections+=1
         for parent in path:parent.has_blocked=True;parent.survival=None
-        missing=[n for n in path[:-1] if n.cpu_logits is None]
+        missing=[n for n in path[:-1] if n.cpu_logits is None and len(n.choices)>1]
         if missing:
             # One transfer per failed proposal, none on normal valid draws.
             rows=torch.stack([n.proposal_logits() for n in missing]).float().cpu().double()
@@ -87,11 +97,16 @@ class RejectedEventTree:
             for token in current.choices:
                 child=current.children.get(token)
                 adjustments.append(child.survival if child is not None and child.has_blocked else 0.)
+            if len(adjustments)==1:
+                current.survival=adjustments[0]
+                continue
             local_temperature=temperature if current.temperature is None else current.temperature
             if local_temperature==0:
                 # A greedy draw can still take the best surviving choice.
                 current.survival=0. if any(math.isfinite(value) for value in adjustments) else -math.inf
                 continue
+            if current.cpu_logits is None:
+                current.cpu_logits=current.proposal_logits().detach().float().cpu().double()
             values=current.cpu_logits[list(current.choices)]/local_temperature
             remaining=values+torch.tensor(adjustments,dtype=torch.float64)
             current.survival=float(torch.logsumexp(remaining,0)-torch.logsumexp(values,0))

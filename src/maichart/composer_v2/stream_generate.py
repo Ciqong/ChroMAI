@@ -11,6 +11,7 @@ import torch
 from .codec import render_atom
 from .stream_data import StreamDataset,collate_stream
 from .retry_sampling import RejectedEventTree,RetrySpaceExhausted
+from .proven_guard import ProvenTokenGuard
 from .generate import WindowSampler,_sample,_atom_heads,_new_guard,_check_window,_comfort,_action_sampling,_sampling_policy
 from .audio_metadata import resolve_chart_metadata
 from maichart.event_timing import EventPoint
@@ -70,7 +71,8 @@ class RecoveryBudget:
 
 class GrammarDeadEnd(ValueError):
     def __init__(self,diagnostic):
-        super().__init__('Component grammar has no legal continuation')
+        super().__init__('native_precheck_resampled_proposal' if diagnostic.get('reason')=='proven_conflict_replan'
+                         else 'Component grammar has no legal continuation')
         self.diagnostic=diagnostic
 
 
@@ -151,6 +153,7 @@ class EventSampler(WindowSampler):
         if intent_options is not None:
             self.batch.update(intent_options)
         self.max_tokens=model.config.max_tokens;self.cache=model.encode_audio(self.batch)
+        self._defer_forced_tokens=hasattr(model,'rewind_decode_cache')
         if intent_options is not None and 'intent_plan' not in intent_options:
             intent_options['intent_plan'] = self.cache.get('intent_plan')
         if getattr(model.config,'intensity_policy','off')!='off' and not hasattr(dataset,'intensity_profile'):
@@ -278,7 +281,8 @@ class EventSampler(WindowSampler):
         if cached is not None and cached[0]==key:
             return cached[1]
         from .forward_feasibility import ForwardFeasibilityGuard
-        fg=ForwardFeasibilityGuard(guard,self.codec,song=self.song,policy=policy,forward_tap_on_slide_ms=tos_ms)
+        fg=(ProvenTokenGuard(guard,self.codec,_check_window,self.retry_stats) if policy=='proven_v1' else
+            ForwardFeasibilityGuard(guard,self.codec,song=self.song,policy=policy,forward_tap_on_slide_ms=tos_ms))
         self._forward_cache=(key,fg)
         return fg
 
@@ -319,7 +323,9 @@ class EventSampler(WindowSampler):
     def next(self,target,allowed,*,action=False):
         if getattr(self,'progress',None) is not None:self.progress.pulse()
         if len(target)>=self.max_tokens//2:raise RefreshContext('Component budget reached inside next event')
-        if not allowed:
+        restart=getattr(self,'_restart_close',None)
+        self._restart_close=None
+        if not allowed and restart is None:
             scope=getattr(self,'proposal_scope',{})
             begin=scope.get('target_prefix_length',0)
             tokens=list(target[begin:])
@@ -329,7 +335,34 @@ class EventSampler(WindowSampler):
         fixed_retry=bool(getattr(self,'_retry_offset',0))
         tree=self._fixed_retry_tree if fixed_retry else getattr(self,'_retry_tree',None)
         relative=target[len(self._retry_base):] if tree is not None else None
+        capture_head=action and getattr(self,'_capture_hand',False) and target[-1] in self.codec.phases
+        choices=allowed if fixed_retry else getattr(self,'_free_choices',allowed)
+        if restart is not None:
+            # Preserve the model's preference to stop adding notes. Route the
+            # disallowed closure's mass to abandoning this proposal instead
+            # of forcing additional fingers or denominator digits.
+            allowed=(*allowed,restart)
+            choices=allowed
+        if (getattr(self,'_defer_forced_tokens',False) and getattr(self,'_retry_condition',False)
+                and len(allowed)==1 and tuple(choices)==tuple(allowed) and not capture_head
+                and restart is None and getattr(self,'_probability',None) is None):
+            token=allowed[0]
+            if tree is not None:
+                tree.forced(relative,token,self.action_temperature if action else self.temperature,self._retry_condition)
+            # The next genuine choice processes the pending forced tokens in
+            # one causal decode. No model probability or RNG draw is needed here.
+            return token
         logits=tree.cached(relative) if tree is not None else None
+        hand_key=(tree,tuple(relative)) if tree is not None and capture_head else None
+        if (logits is None and fixed_retry and getattr(self,'_shared_time_prefix',None) is not None
+                and getattr(self,'_reference_free',None) is None and getattr(self,'_layout_free',None) is None):
+            # The layout scaffold changes allowed tokens and retry weights,
+            # but the raw causal logits at an identical prefix are identical.
+            source_prefix=(*self._shared_time_prefix,*relative)
+            logits=self._retry_tree.cached(source_prefix)
+            if logits is not None:
+                if capture_head:hand_key=(self._retry_tree,source_prefix)
+                self.retry_stats['shared_prefix_logits']=self.retry_stats.get('shared_prefix_logits',0)+1
         cache_miss=logits is None
         if logits is None:
             if getattr(self,'_retry_cache_dirty',False):self._rewind(target)
@@ -338,20 +371,24 @@ class EventSampler(WindowSampler):
         else:
             self._retry_cache_dirty=True
             self.retry_stats['decoder_cache_hits']=self.retry_stats.get('decoder_cache_hits',0)+1
-        if (action and getattr(self, '_capture_hand', False) and target[-1] in self.codec.phases):
+        if capture_head:
             # A retry tree stores logits only. Rebuild this one query if its
             # matching decoder state is absent, without consuming another draw.
-            if not cache_miss:
-                self._rewind(target)
-                self._logits(target)
-            self._current_hand_plan = self._read_hand_plan()
+            prior=getattr(self,'_proposal_hand',None)
+            if not cache_miss and prior is not None and prior[0]==hand_key:
+                self._current_hand_plan=prior[1]
+            else:
+                if not cache_miss:
+                    self._rewind(target)
+                    self._logits(target)
+                self._current_hand_plan=self._read_hand_plan()
+                self._proposal_hand=(hand_key,self._current_hand_plan)
         if action:
             generator,temperature,top_p=self.action_generator,self.action_temperature,self.action_top_p
         else:
             generator,temperature,top_p=self.generator,self.temperature,self.top_p
         raw_logits=logits
         grammar=getattr(self,'_audit_grammar',None) or getattr(self,'_free_choices',allowed)
-        choices=allowed if fixed_retry else getattr(self,'_free_choices',allowed)
         if action and cache_miss and (getattr(self,'_reference_free',None) is not None
                                       or getattr(self,'_layout_free',None) is not None):
             logits=self._configuration_logits(logits,target)
@@ -377,7 +414,17 @@ class EventSampler(WindowSampler):
                     temperature=1.
         else:
             logits=guided
-        token=_sample(logits,allowed,generator,temperature,top_p)
+        if restart is not None and restart in allowed:
+            retry_action=logits.numel()
+            logits=torch.cat((logits,logits[restart:restart+1]))
+            allowed=tuple(retry_action if t==restart else t for t in allowed)
+            token=_sample(logits,allowed,generator,temperature,top_p)
+            if token==retry_action:
+                if tree is not None:tree.reject([*relative,restart])
+                self.retry_stats['preclose_replans']=self.retry_stats.get('preclose_replans',0)+1
+                raise GrammarDeadEnd(dict(**self.proposal_scope,reason='proven_conflict_replan'))
+        else:
+            token=_sample(logits,allowed,generator,temperature,top_p)
         if getattr(self,'_probability',None) is not None:
             self._probability.record(raw_logits,token,grammar,role='configuration' if action else 'timing',
                 proposal_logits=logits,allowed=allowed,temperature=temperature,top_p=top_p)
@@ -607,6 +654,7 @@ class EventSampler(WindowSampler):
         else:self._probability=None
         self.last_probability_event=None
         self._audit_grammar=None
+        self._restart_close=None
         self.proposal_scope=dict(after=str(after),audio_end_beat=str(end),target_prefix_length=len(target),
             fixed_beat=str(fixed.beat) if fixed is not None else None)
         scope=(tuple(target),after,end) if review_bounds is None else (tuple(target),after,end,review_bounds,review_stop)
@@ -651,18 +699,23 @@ class EventSampler(WindowSampler):
                 return time
         else:
             time=self.codec._time(fixed.beat)
+            self._shared_time_prefix=tuple(time) if scope==getattr(self,'_retry_scope',None) else None
             fixed_scope=(*scope,fixed.beat,wanted)
             if fixed_scope!=getattr(self,'_fixed_retry_scope',None):
                 self._fixed_retry_tree=RejectedEventTree();self._fixed_retry_scope=fixed_scope
             self._retry_offset=len(time);self._retry_base.extend(time)
             self._forced_time_probability(target,time,after,end)
         event_beat=fixed.beat if fixed is not None else self._time_beat(time)
-        out=_PlannedTokens(time) if self._capture_hand else list(time)
+        proven=isinstance(fg,ProvenTokenGuard)
+        out=_PlannedTokens(time) if self._capture_hand or proven else list(time)
         used=set();atom=[];count=0;completed_atoms=[]
         while True:
             rejected_closures=[]
             if not atom:
                 if wanted is not None and count==wanted:
+                    if proven and fg.transition(event_beat,completed_atoms) is None:
+                        self.reject(out)
+                        raise GrammarDeadEnd(dict(**self.proposal_scope,reason='proven_fixed_event_conflict'))
                     if self._probability is not None:
                         if getattr(self,'_retry_cache_dirty',False):self._rewind(target+out)
                         logits=self._logits(target+out)
@@ -671,16 +724,24 @@ class EventSampler(WindowSampler):
                             (*self.codec.kind_ids,self.codec.event_end_id),role='configuration',forced=True)
                     self._finish_probability()
                     if self._capture_hand:out.hand_probabilities=self._current_hand_plan
-                    out.append(self.codec.event_end_id);return out
+                    out.append(self.codec.event_end_id)
+                    if proven:self._bind_transition(out,fg,event_beat,completed_atoms)
+                    return out
                 uncond_free=tuple(self.codec.kind_ids)+((self.codec.event_end_id,) if count else ())
                 uncond_allowed=tuple(self.codec.kind_ids)+((self.codec.event_end_id,) if count and wanted is None else ())
                 self._audit_grammar=uncond_free
                 if fg is not None:
                     atoms_tuple=tuple(completed_atoms)
-                    free_filtered=fg.filter_atom_start_choices(uncond_free,event_beat,atoms_tuple)
-                    allowed=fg.filter_atom_start_choices(uncond_allowed,event_beat,atoms_tuple)
-                    if not allowed and wanted is None and count and self.codec.event_end_id in uncond_free:
+                    if proven and wanted is not None:
+                        free_filtered=allowed=uncond_allowed
+                    else:
+                        free_filtered=fg.filter_atom_start_choices(uncond_free,event_beat,atoms_tuple)
+                        allowed=(free_filtered if uncond_free==uncond_allowed else
+                                 fg.filter_atom_start_choices(uncond_allowed,event_beat,atoms_tuple))
+                    if not proven and not allowed and wanted is None and count and self.codec.event_end_id in uncond_free:
                         allowed=(self.codec.event_end_id,)
+                    if proven and wanted is None and count and self.codec.event_end_id not in allowed:
+                        self._restart_close=self.codec.event_end_id
                     self._free_choices=free_filtered if free_filtered else uncond_free
                 else:
                     allowed=uncond_allowed
@@ -694,13 +755,25 @@ class EventSampler(WindowSampler):
                 ) if fg is not None else uncond_next
                 # Sample an out-of-bounds close as a rejection. Masking it here
                 # would transfer that probability to additional digits.
-                free_next=(*free_next,*rejected_closures)
+                if proven and rejected_closures:
+                    self._restart_close=rejected_closures[0]
+                else:
+                    free_next=(*free_next,*rejected_closures)
                 self._free_choices=free_next
                 allowed=free_next
                 if wanted is not None and self.codec.tokens[atom[0]]=='N:tap':
                     positions=sum(self.codec.tokens[t].startswith('P:') for t in atom)
                     if count+positions>=wanted:
                         allowed=tuple(t for t in allowed if not self.codec.tokens[t].startswith('P:'))
+                    elif proven and count+positions+1==wanted:
+                        allowed=fg.filter_last_tap(allowed,atom,event_beat,completed_atoms)
+                if proven and wanted is not None and self.codec.end_note_id in allowed:
+                    text=render_atom([self.codec.tokens[t] for t in atom])
+                    if count+len(_atom_heads(text))==wanted and fg.transition(event_beat,(*completed_atoms,text)) is None:
+                        allowed=tuple(t for t in allowed if t!=self.codec.end_note_id)
+                        self._restart_close=self.codec.end_note_id
+            if proven and not allowed and self._restart_close is None:
+                self.reject(out)
             token=self.next(target+out,allowed,action=True);out.append(token)
             if token in rejected_closures:
                 self.reject(out)
@@ -711,6 +784,7 @@ class EventSampler(WindowSampler):
             if token==self.codec.event_end_id:
                 self._finish_probability()
                 if self._capture_hand:out.hand_probabilities=self._current_hand_plan
+                if proven:self._bind_transition(out,fg,event_beat,completed_atoms)
                 return out
             atom.append(token)
             if token==self.codec.end_note_id:
@@ -718,6 +792,12 @@ class EventSampler(WindowSampler):
                 completed_atoms.append(rendered)
                 heads=_atom_heads(rendered)
                 used.update(heads);atom=[];count+=len(heads)
+
+    @staticmethod
+    def _bind_transition(ids,fg,beat,atoms):
+        from .phrase_search import CheckedEvent
+        point=EventPoint(beat,'/'.join(atoms))
+        ids.checked_transition=CheckedEvent(point,tuple(ids),expected_guard=fg.guard,checked_guard=fg.transition(beat,atoms))
 
 
 def restore_prefix(points,tempo,clock,duration,failed_beat,conflict_sources=(),*,rejected=(),guard_options=None):
@@ -1007,6 +1087,9 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
                     except RetrySpaceExhausted:
                         retry_stats['exhausted_subtrees']=retry_stats.get('exhausted_subtrees',0)+1
                         break
+                    except GrammarDeadEnd:
+                        if getattr(args,'forward_feasibility',None)!='proven_v1':raise
+                        continue
                     candidates.append((model.codec.decode_points(alternative)[0],alternative))
                     candidate_probabilities.append(getattr(sampler,'last_probability_event',None))
                 feasible=[];event_rank_rows=[]
@@ -1084,6 +1167,13 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
                     **({'grammar':error.diagnostic} if isinstance(error,GrammarDeadEnd) else {})))
         if done:break
         if need_refresh:sampler=None;continue
+        if selected is None and points and getattr(args,'forward_feasibility',None)=='proven_v1':
+            from maichart.generation.muri.model import TPS
+            if audio.duration_sec-clock.at(points[-1].beat)<=1./TPS:
+                # Candidates were tried. The retained chart already reaches
+                # the last native judgement tick; export that intact prefix.
+                retry_stats['finished_in_last_judge_tick']=1
+                break
         if selected is None:
             budget_left=recovery.available
             if points and rejected and budget_left and hold_release_repair:
@@ -1142,7 +1232,9 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
                         after_floor=max(after_floor,skip_to)
                         print('composer_v2_conflict_beat_skipped '+json.dumps(entry,ensure_ascii=False),flush=True)
                         continue
-            if exhaustion_policy=='report':
+            # The explicit proof-only mode must not re-admit a known
+            # rejected completion when its recovery budget runs out.
+            if exhaustion_policy=='report' and getattr(args,'forward_feasibility',None)!='proven_v1':
                 admitted=admit_physical_conflict(guard,rejected,after)
                 if admitted:
                     pending_phrase.clear()
