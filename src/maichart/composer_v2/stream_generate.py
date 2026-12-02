@@ -646,6 +646,12 @@ class EventSampler(WindowSampler):
         return time
 
     def propose(self,target,after,end,fixed=None,*,review_bounds=None,review_stop=False):
+        opening_floor=getattr(getattr(self,'song',None),'first_event_after',Fraction(-1))
+        after=max(after,opening_floor)
+        if review_bounds is not None and review_bounds[0]<opening_floor:
+            review_bounds=opening_floor,review_bounds[1]
+        if fixed is not None and fixed.beat<=opening_floor:
+            raise ValueError('Fixed onset is inside leading digital silence')
         self._capture_hand = hasattr(getattr(self, 'model', None), 'hand_plan')
         self._current_hand_plan = None
         if getattr(self,'record_probabilities',False):
@@ -678,7 +684,7 @@ class EventSampler(WindowSampler):
             bounds = review_bounds if review_bounds is not None else getattr(self,'_gap_bounds',None)
             time = self._sample_time(target, after, end, bounds, fg, review_stop=review_stop)
             recovery = getattr(self, 'gap_recovery', None)
-            if recovery is not None and bounds is None:
+            if recovery is not None and bounds is None and (opening_floor < 0 or getattr(getattr(self,'_active_guard',None),'prefix',())):
                 proposed = None if time == [self.codec.eos_id] else self._time_beat(time)
                 prefix = getattr(self._active_guard,'prefix', ())
                 occupied = max((finish for _, _, finish, sustained in prefix if sustained), default=0.)
@@ -876,6 +882,8 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
     )
     exhaustion_policy=resolve_policy(getattr(args,'exhaustion_policy','auto'),config.sequence_policy)
     song=ComposerV2Song(audio_path.stem,audio_path,audio_path,5,args.level,[],clock,end,condition,audio=audio,condition_known=known)
+    from .leading_silence import first_event_after
+    song.first_event_after=first_event_after(timing_report.get('leading_silence',{}),clock,end,model.codec)
     guidance_requested=getattr(args,'radar_style_guidance',False)
     if guidance_requested:
         from .condition_guidance import ConditionGuidance, KEYS
@@ -926,7 +934,7 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
     guard=_new_guard(tempo,first,audio.duration_sec,guard_options=tail_settings)
     points=[];target=[];sampler=None;committed_in_context=0;refreshes=0;rollbacks=[];repairs=[];done=False
     duration_repairs=[];release_trials=set();bypassed_events=[];downgraded_or_skipped=[]
-    after_floor=Fraction(-1)
+    after_floor=song.first_event_after
     retry_stats={};native_memo={};pending_phrase=[];phrase_trials=[];phrase_count=0
     levare_motion_cache = OrderedDict() if levare else None
     event_rank_count=0;event_candidates_scored=0;event_rankings=[]
@@ -1199,7 +1207,7 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
                 recovery.spend()
                 points,guard,report=replay;report['recovery_state']=recovery.report();rollbacks.append(report);sampler=None
                 omitted_history=frozenset()
-                after_floor=points[-1].beat if points else Fraction(-1)
+                after_floor=points[-1].beat if points else song.first_event_after
                 print('composer_v2_rollback '+json.dumps(report),flush=True);continue
             elif exhaustion_policy=='downgrade_or_skip':
                 resolved=downgrade_or_skip_conflict(guard,rejected,after)

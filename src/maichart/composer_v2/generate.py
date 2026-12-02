@@ -685,6 +685,9 @@ def prepare_inputs(args,config,device,audio_store_override=None):
         audio=store.load(audio_path)
     finally:
         store.close()
+    if config.sequence_policy=='continuous_events_v1':
+        from .leading_silence import inspect_pcm
+        timing_report=dict(timing_report,leading_silence=inspect_pcm(audio_path))
     return tempo,first,timing_report,audio
 
 
