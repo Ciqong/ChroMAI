@@ -648,6 +648,12 @@ def start_train(handler,payload,*,runtime):
     _arg(args,'--intensity-curve',curve_requested)
     settings.update(intensity_curve=curve_requested,intensity_policy=curve_policy)
     from maichart.composer_v2 import timing_recovery
+    from maichart.composer_v2 import slide_route_learning
+    route_requested = _choice(payload, 'slide_route_learning', 'auto', ('off','auto',slide_route_learning.POLICY))
+    settings['slide_route_learning'] = slide_route_learning.resolve(route_requested, parent_contract,
+        resume=mode=='resume', phrase_only=scope in PHRASE_SCOPES)
+    if route_requested != 'auto':
+        _arg(args, '--slide-route-learning', route_requested)
     requested_recovery=_choice(payload,'timing_recovery','auto',timing_recovery.CHOICES)
     recovery_policy=timing_recovery.resolve(requested_recovery,sequence_policy=sequence_policy,
         saved=parent_contract.get('timing_recovery','off'),resume=mode=='resume')

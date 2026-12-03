@@ -238,6 +238,16 @@ def _canonical_beat_shift(first_sec, period_sec):
     return m
 
 
+def _bar_supports_audio_zero(period, downbeats):
+    # A phase just below one period can represent a slightly early pulse at
+    # audio zero. Confirm the beat numbering independently using detected bars.
+    pulses = np.asarray(downbeats, dtype=float) / period
+    nearest = np.rint(pulses)
+    on_grid = nearest[np.abs(nearest - pulses) * period <= min(.05, period * .15)]
+    return (len(on_grid) >= 8 and len(on_grid) >= .6 * len(pulses)
+            and np.mean(on_grid.astype(np.int64) % 4 == 0) >= .75)
+
+
 def _calibrate_tempo_octave(tempo, effective_first, *, manual_first, downbeats, policy):
     raw_bpm = float(tempo[0].bpm)
     scale_frac = Fraction(1, 1)
@@ -419,7 +429,7 @@ def resolve_timing(audio_path, cache_dir, bpm=None, first=None, tempo_map=None, 
         first_source='manual' if manual_first is not None else 'detected_beat_phase',
         warnings=[], automatic_tempo_map_applied=False,limitations=['Automatic maps estimate periodic audio clocks; they do not recover an authored tempo map uniquely.',
             'Half/double tempo and integer beat/bar origin can be ambiguous; no meter is inferred.',
-            'Automatic first is a canonical phase modulo the initial beat period, not the first sound time.'])
+            'Automatic first denotes the beat origin. A near-zero origin can be slightly negative when supported by detected downbeats.'])
     if tempo is None or manual_first is None:
         beats, detected = _detect(path, cache_dir, device)
         report.update(detected)
@@ -495,6 +505,27 @@ def resolve_timing(audio_path, cache_dir, bpm=None, first=None, tempo_map=None, 
                 report['first_source'] = 'bar_downbeat_aligned'
             elif db_report.get('blocked_by_intro_pickup'):
                 report['warnings'].append('检测到强拍相位前存在前奏／弱起起音，为避免首音落入负拍已保留原首拍相位。')
+        if (manual_first is None and tempo_map is None and len(tempo) == 1
+                and tempo_detection != 'legacy' and downbeat_alignment == 'off'):
+            period = 60. / tempo[0].bpm
+            if 0. < period - effective_first <= min(.005, .05 * period):
+                if downbeats is None:
+                    downbeats = _recover_cached_downbeats(cache_dir, detected)
+                if _bar_supports_audio_zero(period, downbeats):
+                    report['previous_phase_first'] = effective_first
+                    # Choose the equivalent signed origin. Retain every pulse
+                    # in audio seconds, including far beyond the opening.
+                    effective_first -= period
+                    report['first_source'] = 'audio_zero_downbeat_consensus'
+        if (manual_first is None and tempo_map is None and len(tempo) == 1
+                and envelope is not None and tempo_detection != 'legacy'):
+            from .leading_silence import inspect_pcm, opening_grid_adjustment
+            silence = inspect_pcm(path)
+            report['leading_silence'] = silence
+            adjustment = opening_grid_adjustment(effective_first, tempo[0].bpm, silence, envelope)
+            if adjustment is not None:
+                effective_first = adjustment['first']
+                report.update(first_source='opening_grid_alignment', opening_grid_alignment=adjustment)
         if (tempo_detection != 'legacy' and tempo_map is None) or tempo_octave_policy != 'off' or downbeat_alignment != 'off':
             clock=TempoClock(tempo,effective_first)
             ix=np.clip(np.searchsorted(clock._seconds_arr,beats,side='right')-1,0,len(tempo)-1)

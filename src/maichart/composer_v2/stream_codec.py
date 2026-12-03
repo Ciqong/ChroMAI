@@ -7,7 +7,6 @@ from float-to-Fraction conversion of an estimated audio clock.
 from fractions import Fraction
 from bisect import bisect_left,bisect_right
 from collections import OrderedDict
-from copy import copy
 from .codec import ComponentCodec, SPECIAL, VocabularyCoverageError, component_inventory, render_atom
 from maichart.event_timing import EventPoint
 
@@ -28,28 +27,6 @@ class StreamCodec(ComponentCodec):
         self._phase_bounds=(self._phase_order[0],self._phase_order[-1]) if self.phases else None
         self.digits={self.ids['NUM:'+str(i)]:str(i) for i in range(10)}
         self._note_tokens = OrderedDict()
-        self.opening_onset = None
-
-    def with_opening_onset(self, nominal, audible):
-        """Use the downbeat token for one corrected chart time in this song."""
-        codec = copy(self)
-        codec.opening_onset = (nominal, audible)
-        codec._opening_tokens = (self._time(nominal)[-1], self._time(audible)[-1])
-        return codec
-
-    def _opening_position(self, beat):
-        # Swap the two positions so the timing grammar and both round-trip
-        # directions agree, even for a bounded review of this beat.
-        if self.opening_onset is not None:
-            nominal, audible = self.opening_onset
-            if beat == nominal:
-                return audible
-            if beat == audible:
-                return nominal
-        return beat
-
-    def beat_at_phase(self, whole, token):
-        return self._opening_position(whole + self.phases[token])
 
     def _encode_note_text(self, text):
         cached = self._note_tokens.get(text)
@@ -76,7 +53,7 @@ class StreamCodec(ComponentCodec):
         special=(*SPECIAL,'[AT]','[PHASE]','[END_EVENT]')
         return cls([*special,*sorted(values-set(special))],sorted(patterns),ticks_per_beat,window_beats)
     def _time(self,value):
-        value=self._opening_position(Fraction(value))
+        value=Fraction(value)
         if value<0:raise ValueError('Continuous clock uses nonnegative absolute beats')
         integer=value.numerator//value.denominator;phase=value-integer
         token='F:'+str(phase)
@@ -100,12 +77,7 @@ class StreamCodec(ComponentCodec):
             elif value==self.phase_id:
                 current=float(int(integer));reading=False
             elif value in self.phases:current=float(Fraction(int(integer))+self.phases[value])
-            elif value==self.tgt_id:
-                # The initial cursor may be zero even before any notes exist.
-                beat = Fraction(cursor)
-                if self.opening_onset is not None and beat == self.opening_onset[1]:
-                    beat = self.opening_onset[0]
-                current = float(beat)
+            elif value==self.tgt_id:current=float(Fraction(cursor))
             elif value in (self.bos_id,self.ctx_id,self.carry_id,self.ref_id):current=0.
             yield current,integer,reading
 
@@ -120,7 +92,7 @@ class StreamCodec(ComponentCodec):
                 integer='';reading=True
             elif reading and value in self.digits:integer+=self.digits[value]
             elif value==self.phase_id:reading=False
-            elif value in self.phases:clock=self.beat_at_phase(int(integer),value)
+            elif value in self.phases:clock=Fraction(int(integer))+self.phases[value]
             elif value==self.end_note_id:atoms.append(render_atom(atom));atom=[]
             elif value==self.event_end_id:
                 if clock is None or not atoms or atom:raise ValueError('Incomplete onset')
@@ -161,12 +133,7 @@ class StreamCodec(ComponentCodec):
             # legal. Preserve token-ID order, including equivalent spellings.
             start=bisect_right(self._phase_order,lower)
             stop=bisect_left(self._phase_order,upper)
-            choices=self._phases_by_time[start:stop]
-            if self.opening_onset is not None and whole == self.opening_onset[0]:
-                nominal,audible=self._opening_tokens
-                if (nominal in choices) != (audible in choices):
-                    choices=[audible if token==nominal else nominal if token==audible else token for token in choices]
-            return tuple(sorted(choices))
+            return tuple(sorted(self._phases_by_time[start:stop]))
         digits=''.join(self.digits[i] for i in prefix[1:])
         def possible(s):
             if len(s)>1 and s[0]=='0':return False

@@ -7,7 +7,6 @@ import json
 import math
 import numpy as np
 import torch
-from maichart.event_timing import EventPoint
 from .data import ComposerV2Dataset,collate_composer_v2
 from .defaults import (MUSICAL_CONTEXT_PROBABILITY, AUDIO_WRITING_POLICIES, BOUNDARY_WRITING,
                        GRID_WRITING_POLICIES, MOTION_WRITING_POLICIES)
@@ -463,7 +462,7 @@ class StreamDataset(ComposerV2Dataset):
         result = {}
         if getattr(self, 'onset_readout_policy', 'off') != 'off':
             from .onset_readout import audio_tiles
-            result.update(audio_tiles(song, anchors, self.onset_phases, opening_onset=self.codec.opening_onset))
+            result.update(audio_tiles(song, anchors, self.onset_phases))
         if self._paired_music():
             from .music_evidence import entry_preview
             result['entry_preview_features'] = torch.as_tensor(entry_preview(self._profile(song), anchors))
@@ -601,13 +600,7 @@ class StreamDataset(ComposerV2Dataset):
             shift,score=aligned
             ahead=2*getattr(self,'refresh_events',16)
             if _prefix_end is None:
-                source = known
-                opening = codec.opening_onset
-                if opening is not None and known and known[0].beat == opening[1]:
-                    # Reuse the musical beat when shifting a reference to a
-                    # different phrase. The local playback offset stays put.
-                    source = [EventPoint(opening[0], known[0].note_text), *known[1:]]
-                reference=reference_points(source,cursor,shift,display_ahead=min(self.window_beats,max(0,self._profile(song).beats-math.floor(cursor))) if evidence_v2 else self.window_beats,max_ahead_events=ahead)
+                reference=reference_points(known,cursor,shift,display_ahead=min(self.window_beats,max(0,self._profile(song).beats-math.floor(cursor))) if evidence_v2 else self.window_beats,max_ahead_events=ahead)
             else:
                 reference=reference_points(known,cursor,shift,display_ahead=min(self.window_beats,max(0,self._profile(song).beats-math.floor(cursor))) if evidence_v2 else self.window_beats,max_ahead_events=ahead,
                                            beats=song.point_beats,end=_prefix_end)
@@ -809,7 +802,7 @@ class StreamDataset(ComposerV2Dataset):
             out['reference_score']=last[1] if last else None
         if getattr(self, 'onset_readout_policy', 'off') != 'off':
             from .onset_readout import audio_tiles, query_rows
-            out.update(audio_tiles(song, anchors, self.onset_phases, opening_onset=codec.opening_onset))
+            out.update(audio_tiles(song, anchors, self.onset_phases))
             out['phase_queries_cpu'] = query_rows(ids, out['tile_ids'], self.codec.ids['[PHASE]'])
         if getattr(self,'intensity_policy','off')!='off':
             from .intensity import add_item

@@ -109,7 +109,7 @@ class Timeline:
                     s = s._replace(valid=False,row=EMPTY)
                 elif token in codec.phases and s.opened>=0:
                     integer=int(''.join(codec.digits[ids[j]] for j in range(s.opened+1,i-1)))
-                    beat=codec.beat_at_phase(integer, token)
+                    beat=integer+codec.phases[token]
                     t = self.clock.at(beat)
                     active = tuple(a for a in s.active if a[2]>t+1e-8)
                     s = s._replace(active=active,second=t,bpm=self.clock.bpm(beat),row=tuple(_facts(t,s.last,active)))

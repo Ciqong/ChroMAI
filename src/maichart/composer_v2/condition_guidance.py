@@ -9,7 +9,6 @@ import torch
 
 from maichart.generation.conditions import GENERATION_DEFAULTS as REFERENCE
 from maichart.generation.event_quality import PEAK_WINDOW_SEC
-from .onset_readout import phase_beats
 
 POLICY = 'music_soft_v1'
 STYLE_KINDS = {
@@ -156,7 +155,7 @@ class PeakTiming:
 
     def _row(self, whole):
         if whole not in self.rows:
-            seconds = self.clock.at_floats(phase_beats(np.array([whole]), self.phases, self.codec.opening_onset)[0])
+            seconds = self.clock.at_floats(whole + self.phases)
             right = np.searchsorted(self.times, seconds).clip(0,len(self.times)-1)
             left = np.maximum(0,right-1)
             nearest = np.where(np.abs(seconds-self.times[left]) <= np.abs(seconds-self.times[right]),left,right)

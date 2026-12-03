@@ -115,6 +115,7 @@ def parser():
     from .intensity import CHOICES as CURVE_CHOICES
     result.add_argument('--intensity-curve',choices=CURVE_CHOICES,default='auto',
                         help='Train low-frequency event/object rate curves; resume inherits its parent policy')
+    result.add_argument('--slide-route-learning', choices=('auto','off','route_mix_v1'), default='auto')
     result.add_argument('--reviewed-reference-policy',choices=('auto','approved_only','off'),default='auto',
                         help='Allow [REF] on unmarked_weight=0 charts only when every referenced event is approved; resume inherits parent contract')
     result.add_argument('--auto-quality-policy',choices=('auto','on','off'),default='auto',
@@ -741,6 +742,9 @@ def _train(args):
         getattr(args, 'finetune_scope', 'auto'), parent_contract, resume=bool(args.resume),
         initialized=bool(args.init_checkpoint), intent_policy=args.intent_policy, previous_intent=previous_intent, family=family)
     phrase_training = args.finetune_scope in PHRASE_SCOPES
+    from . import slide_route_learning
+    args.slide_route_learning = slide_route_learning.resolve(getattr(args,'slide_route_learning','auto'), parent_contract,
+        resume=bool(args.resume), phrase_only=phrase_training)
     if phrase_training:
         if args.finetune_scope == PHRASE_SELECTOR and not checked['training_capabilities']['levare_phrase_writer']:
             raise ValueError('请先完成「新构思 · 学整段写法」，再用保存的检查点训练「新构思 · 听歌选写法」。')
@@ -1147,6 +1151,8 @@ def _train(args):
         if phrase_training:
             from maichart.levare.phrase_codes import TARGET_VERSION
             contract['levare']['free_phrase_targets'] = TARGET_VERSION
+    if args.slide_route_learning != 'off':
+        contract['slide_route_learning'] = args.slide_route_learning
     if hand_cache_contract:
         contract['hand_labels']=hand_cache_contract
     if args.intent_policy != 'off':
@@ -1419,6 +1425,7 @@ def _train(args):
     gesture_pairs_seen=0
     group_metrics=torch.zeros(7+int(has_geometry),device=device);group_finite=torch.ones((),device=device,dtype=torch.bool)
     group_mass=0.;group_time_mass=0.;group_component_mass=0.;group_phase_mass=0.;group_relation_mass=0.;stop=False
+    route_supervision = slide_route_learning.RouteSupervision(codec) if args.slide_route_learning != 'off' else None
     time_tokens=model.time_tokens.detach().cpu();phase_tokens=model.phase_targets.detach().cpu()
     if device.type=="cuda":torch.cuda.reset_peak_memory_stats(device)
     elif device.type=='xpu':torch.xpu.reset_peak_memory_stats(device)
@@ -1450,6 +1457,8 @@ def _train(args):
             mechanics_mass=batch.get('mechanics_mass',0.)
             budget=max(1.,mass+mechanics_mass) if cpu_valid else 1.
             _select_loss_positions(batch)
+            if route_supervision is not None:
+                route_supervision.attach(batch)
             batch=_device_batch(batch,device)
             if adaptive_replay:
                 free, _ = torch.cuda.mem_get_info(device)

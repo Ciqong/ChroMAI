@@ -10,8 +10,7 @@ import numpy as np
 import torch
 
 from maichart.composer_v2.gap_recovery import MusicGapRecovery
-from maichart.composer_v2.leading_silence import first_event_after, opening_onset
-from maichart.composer_v2.onset_readout import phase_beats, phase_values
+from maichart.composer_v2.leading_silence import first_event_after, opening_grid_adjustment
 from maichart.composer_v2.probability_audit import EventProbability
 from maichart.composer_v2.retry_sampling import RejectedEventTree
 from maichart.composer_v2.stream_codec import StreamCodec
@@ -114,49 +113,32 @@ def check_opening(temperature, *, pickup=False, short=False):
 
 def check_detected_opening_clock(directory):
     times = np.arange(1500) / 100
-    mel = np.zeros((len(times), 98), dtype=np.float32)
-    mel[202, -2] = 2.
-    mel[202:, -1] = 2.
-    audio = SimpleNamespace(mel=mel, mel_times_sec=times, duration_sec=15.)
+    flux = np.zeros_like(times)
+    flux[202] = 2.
     info = dict(verified=True, seconds=2.008, all_silent=False)
     tempo = [EventTempo(F(0), 150.)]
-    first = .38
-    clock = TempoClock(tempo, first)
+    corrected = opening_grid_adjustment(.38, 150., info, (times, flux))
+    assert corrected['beat'] == 4
+    clock = TempoClock(tempo, corrected['first'])
+    origin_clock = TempoClock(tempo, -.002)
+    zero_pad = dict(verified=True, seconds=0., all_silent=False)
+    assert first_event_after(zero_pad, origin_clock, F(30), StreamCodec.fit(['1'])) >= 0
+    assert abs(clock.at(4) - info['seconds']) < 1e-10
+    points = [EventPoint(F(4), '1h[4:1]/5'), EventPoint(F(17, 4), '3')]
     codec = StreamCodec.fit(['1', '1h[4:1]'])
-    nominal, audible, attack = opening_onset(clock, info, audio, codec)
-    assert nominal == F(4)
-    assert clock.at(nominal) < info['seconds'] <= clock.at(audible)
-    assert abs(clock.at(audible) - attack) <= .002
-    view = codec.with_opening_onset(nominal, audible)
-    floor = first_event_after(dict(info, seconds=clock.at(audible)), clock, F(30), codec)
-    point = EventPoint(audible, '1h[4:1]/5')
-    later = EventPoint(F(17, 4), '3')
-    encoded = view.encode_points([point, later])
-    assert encoded == codec.encode_points([EventPoint(nominal, point.note_text), later])
-    assert view.decode_points(encoded) == [point, later]
-    assert view.token_clocks(encoded) == codec.token_clocks(encoded)
-    assert view.token_clocks([view.tgt_id], cursor=audible) == [float(nominal)]
-    assert codec.with_opening_onset(F(0), F(1, 9)).token_clocks([view.tgt_id]) == [0.]
-    assert codec.opening_onset is None
-
-    timing = codec._time(nominal)
-    for index, token in enumerate(timing):
-        assert token in view.time_choices(timing[:index], floor, F(30))
-    for token in view.time_choices(timing[:-1], floor, F(5)):
-        assert view.beat_at_phase(4, token) >= audible
-    assert timing[-1] not in view.time_choices(timing[:-1], audible, F(30))
-    phases = phase_values(view)
-    positions = phase_beats(np.array([4, 5]), phases, view.opening_onset)
-    assert positions[0, phases == 0].item() == float(audible)
-    assert positions[1, phases == 0].item() == 5.
-
-    path = write_playable_chart(directory/'opening.txt', [point, later], tempo_changes=tempo,
-                                end_beat=F(6), bpm=150., first=first, difficulty=5)
+    floor = first_event_after(info, clock, F(30), codec)
+    time = codec._time(F(4))
+    for index, token in enumerate(time):
+        assert token in codec.time_choices(time[:index], floor, F(30))
+    assert codec.decode_points(codec.encode_points(points)) == points
+    path = write_playable_chart(directory/'opening.txt', points, tempo_changes=tempo,
+                                end_beat=F(6), bpm=150., first=corrected['first'], difficulty=5)
     chart = parse_event_chart_text(path.read_text(encoding='utf8'), 5)
-    assert chart.first == first and chart.tempo_changes == tempo and chart.points == [point, later]
-    assert clock.at(chart.points[1].beat) == clock.at(later.beat)
-    audio.mel[:] = 0.
-    assert opening_onset(clock, info, audio, codec) is None
+    assert chart.first == corrected['first'] and chart.tempo_changes == tempo and chart.points == points
+    assert abs(clock.at(chart.points[1].beat) - clock.at(4) - .1) < 1e-12
+    assert opening_grid_adjustment(.32, 150., info, (times, flux)) is None
+    assert opening_grid_adjustment(.42, 150., info, (times, flux)) is None
+    assert opening_grid_adjustment(.38, 150., info, (times, np.zeros_like(flux))) is None
 
 
 def check_active_opening_gap():
@@ -178,6 +160,12 @@ def check_active_opening_gap():
 
 
 if __name__ == '__main__':
+    from maichart.composer_v2.tempo import _bar_supports_audio_zero
+    period = 60. / 180
+    bars = -.002 + np.arange(4, 104, 4) * period
+    assert _bar_supports_audio_zero(period, bars)
+    assert not _bar_supports_audio_zero(period, bars + period)
+    assert not _bar_supports_audio_zero(period, bars[:2])
     with TemporaryDirectory() as folder:
         check_export(Path(folder))
         check_detected_opening_clock(Path(folder))

@@ -635,15 +635,12 @@ class EventSampler(WindowSampler):
         return self._fixed_retry_tree.reject(ids[offset:])
     def _time_beat(self, time):
         split = time.index(self.codec.phase_id)
-        whole = int(''.join(self.codec.digits[i] for i in time[1:split]))
-        return self.codec.beat_at_phase(whole, time[-1])
+        return Fraction(int(''.join(self.codec.digits[i] for i in time[1:split]))) + self.codec.phases[time[-1]]
 
     def _sample_time(self, target, after, end, bounds, fg, *, review_stop=False):
         lower, upper = bounds if bounds else (after, end)
         opening_floor = getattr(getattr(self, 'song', None), 'first_event_after', -1)
-        aligned = self.codec.opening_onset
-        at_silence_boundary = (bounds is None and 0 <= opening_floor == lower < upper
-                               and (aligned is None or not lower < aligned[1] < upper))
+        at_silence_boundary = bounds is None and 0 <= opening_floor == lower < upper
         if at_silence_boundary:
             boundary_beat = math.floor(lower)
             boundary_prefix = self.codec._time(Fraction(boundary_beat))[:-1]
@@ -931,23 +928,10 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
     )
     exhaustion_policy=resolve_policy(getattr(args,'exhaustion_policy','auto'),config.sequence_policy)
     song=ComposerV2Song(audio_path.stem,audio_path,audio_path,5,args.level,[],clock,end,condition,audio=audio,condition_known=known)
-    from .leading_silence import first_event_after, opening_onset
+    from .leading_silence import first_event_after
     codec = model.codec
     silence = timing_report.get('leading_silence', {})
     song.first_event_after = first_event_after(silence, clock, end, codec)
-    if timing_report.get('tempo_detection') != 'legacy':
-        alignment = opening_onset(clock, silence, audio, codec)
-        if alignment is not None:
-            nominal, audible, attack = alignment
-            if song.first_event_after < audible < end:
-                codec = codec.with_opening_onset(nominal, audible)
-                aligned_sec = clock.at(audible)
-                # This is the first audible pulse. Earlier slots on its beat
-                # cannot become a separate event ahead of the downbeat token.
-                song.first_event_after = first_event_after(dict(silence, seconds=aligned_sec), clock, end, codec)
-                timing_report = dict(timing_report, opening_alignment=dict(
-                    nominal_beat=str(nominal), beat=str(audible), nominal_sec=clock.at(nominal),
-                    attack_sec=attack, aligned_sec=aligned_sec))
     guidance_requested=getattr(args,'radar_style_guidance',False)
     if guidance_requested:
         from .condition_guidance import ConditionGuidance, KEYS
@@ -1459,8 +1443,6 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
     progress.update(force=True,stage='exporting',events=len(points))
     from .tail_guard import cleanup
     points,tail_report=cleanup(points,tempo,first,guard)
-    if codec.opening_onset is not None:
-        timing_report['opening_alignment']['used'] = bool(points and points[0].beat == codec.opening_onset[1])
     export_end=Fraction(math.ceil(end*config.ticks_per_beat),config.ticks_per_beat)
     output=write_playable_chart(args.output,points,tempo_changes=[t for t in tempo if t.beat<=end],bpm=tempo[0].bpm,
         first=first,end_beat=export_end,title=chart_meta['title'],artist=chart_meta['artist'],

@@ -974,6 +974,9 @@ class ComposerV2(nn.Module):
             auxiliary=curve_loss(output['curve_rates'],batch,enhanced=self.intensity.enhanced)
             objective=loss+AUX_WEIGHT*auxiliary
         else:objective=loss
+        if 'route_positions' in batch:
+            from .slide_route_learning import loss as route_loss
+            objective = objective + route_loss(logits, batch) / mass
         future_loss=loss.new_zeros(())
         if 'future_configuration_logits' in output and 'future_configuration_targets' in batch:
             prediction=output['future_configuration_logits'].float()

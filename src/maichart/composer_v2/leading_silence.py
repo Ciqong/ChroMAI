@@ -35,7 +35,7 @@ def first_event_after(info, clock, end, codec):
     if info.get('all_silent'):
         return end
     seconds = info.get('seconds', 0.)
-    if not info.get('verified') or not seconds or seconds <= clock.seconds[0]:
+    if not info.get('verified') or seconds <= clock.seconds[0]:
         return Fraction(-1)
     phases = codec._phase_order
     if not phases:
@@ -50,52 +50,27 @@ def first_event_after(info, clock, end, codec):
     return at_slot(start-1) if start else Fraction(-1)
 
 
-def opening_attack(info, audio):
-    """Locate a distinct entrance just after verified digital padding."""
-    if not info.get('verified') or info.get('all_silent') or info.get('seconds', 0.) <= 0.:
+def opening_grid_adjustment(first, bpm, silence, envelope):
+    """Move an automatic constant clock just enough to clear verified padding."""
+    if not silence.get('verified') or silence.get('all_silent') or envelope is None:
         return None
-    times = audio.mel_times_sec
-    start = info['seconds']
-    lo, hi = np.searchsorted(times, [start, start + .10])
-    lo = max(1, lo)
-    if hi <= lo:
+    boundary = silence['seconds']
+    if boundary <= 0.:
         return None
-    features = audio.mel[lo-1:hi, -2:]
-    flux = features[1:, 0]
-    rise = np.diff(features[:, 1]).clip(0.)
-    # Require a sudden rise in both energy and spectrum. Average the adjacent
-    # high-evidence frames because the analysis windows straddle a transient.
-    weight = np.sqrt(flux.clip(0.) * rise)
-    peak = int(weight.argmax())
-    if weight[peak] < .35:
+    period = 60. / bpm
+    beat = round((boundary - first) / period)
+    elapsed = beat * 60. / bpm
+    nominal = first + elapsed
+    # Only reconcile a small disagreement on an existing pulse. A pickup
+    # clearly between beats must keep its own rhythm.
+    if beat < 0 or not 0. < boundary - nominal <= min(.030, period / 12):
         return None
-    left, right = max(0, peak - 1), min(len(weight), peak + 2)
-    return float(np.average(times[lo+left:lo+right], weights=weight[left:right]))
-
-
-def opening_onset(clock, info, audio, codec):
-    """Find a playable position for a clipped opening pulse on a constant clock."""
-    if len(clock.beats) != 1:
+    times, flux = envelope
+    left, right = np.searchsorted(times, [boundary, boundary + .030], side='left')
+    entrance = flux[left:right]
+    if not np.any(np.isfinite(entrance) & (entrance >= .35)):
         return None
-    attack = opening_attack(info, audio)
-    if attack is None:
-        return None
-    period = 60. / clock.bpms[0]
-    beat = Fraction(round((attack - clock.seconds[0]) / period))
-    if beat < 0 or Fraction(0) not in codec._phase_order:
-        return None
-    nominal = clock.at(beat)
-    delta = attack - nominal
-    if not nominal < info['seconds'] <= attack or not 0. < delta <= min(.065, period / 5):
-        return None
-    candidates = []
-    for phase in codec._phase_order:
-        seconds = clock.at(beat + phase)
-        if seconds > attack + .002:
-            break
-        if info['seconds'] <= seconds < audio.duration_sec and abs(seconds - attack) <= .002:
-            candidates.append((phase.denominator, abs(seconds - attack), beat + phase))
-    if not candidates:
-        return None
-    _, _, aligned = min(candidates)
-    return beat, aligned, attack
+    adjusted = boundary - elapsed
+    if adjusted + elapsed < boundary:
+        adjusted = math.nextafter(boundary, math.inf) - elapsed
+    return dict(beat=beat, previous_first=first, first=adjusted, padding_end_sec=boundary)
