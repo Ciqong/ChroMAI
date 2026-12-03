@@ -3,6 +3,7 @@ from fractions import Fraction
 from collections import ChainMap
 from copy import copy, deepcopy
 from pathlib import Path
+import hashlib
 import json
 import math
 import numpy as np
@@ -13,11 +14,42 @@ from .retry_sampling import RejectedEventTree,RetrySpaceExhausted
 from .generate import WindowSampler,_sample,_atom_heads,_new_guard,_check_window,_comfort,_action_sampling,_sampling_policy
 from .audio_metadata import resolve_chart_metadata
 from maichart.event_timing import EventPoint
-from maichart.generation.event_compile import compile_event_points
+from .song_package import write_generated_chart
 from maichart.composer.event_set_codec import _atoms
 
 
 class RefreshContext(ValueError):pass
+
+
+class _PlannedTokens(list):
+    """Keep a sampled group's pre-layout readout with that specific proposal."""
+    hand_probabilities = None
+
+
+def _committed_readouts(points,records,make_sampler):
+    result=[]
+    for index,point in enumerate(points):
+        entry=records.get(point.beat)
+        previous=points[index-1] if index else None
+        if entry is None or entry[0] is not point or entry[1]!=point.note_text or entry[2] is not previous:
+            break
+        result.append((*entry[3],'committed'))
+    # An edit can change every subsequent hand. Replay both the pre-note
+    # forecast and the actual post-note readout in bounded causal batches.
+    while len(result)<len(points):
+        start=len(result)
+        replay=make_sampler(points[:start])
+        tokens=[]; ends=[]
+        for point in points[start:start+replay.dataset.refresh_events]:
+            group=replay.codec.encode_points([point])
+            if ends and (len(replay.prefix)+len(tokens)+len(group)>replay.max_tokens or
+                         replay.dataset._evidence_v2() and point.beat>=replay.reference_refresh_beat):
+                break
+            tokens.extend(group)
+            ends.append(len(replay.prefix)+len(tokens)-1)
+        replay._logits(tokens)
+        result.extend((*replay._read_committed_hands(i),'final_prefix_replay') for i in ends)
+    return result
 
 
 class RecoveryBudget:
@@ -84,7 +116,8 @@ def _duration_head_pulse(codec, atom):
 
 
 class EventSampler(WindowSampler):
-    def __init__(self,model,dataset,song,points,device,rng,args,*,action_generator=None,history_exclude=()):
+    def __init__(self,model,dataset,song,points,device,rng,args,*,action_generator=None,history_exclude=(),
+                 intent_options=None):
         self.progress=getattr(args,'_generation_progress',None)
         self.model=model;self.codec=model.codec;self.dataset=dataset;self.song=song
         self.device=device;self.generator=rng;self.temperature=args.temperature;self.top_p=args.top_p
@@ -104,7 +137,13 @@ class EventSampler(WindowSampler):
         self.batch['onset_strength'] = effective_strength(getattr(args,'onset_strength',None),
             getattr(model.config,'onset_readout_policy','off'))
         self.batch['intensity_strength']=getattr(args,'intensity_strength',1.)
+        if hasattr(model,'hand_memory'):
+            self.batch['use_hand_feedback']=not getattr(args,'no_hand_memory_feedback',False)
+        if intent_options is not None:
+            self.batch.update(intent_options)
         self.max_tokens=model.config.max_tokens;self.cache=model.encode_audio(self.batch)
+        if intent_options is not None and 'intent_plan' not in intent_options:
+            intent_options['intent_plan'] = self.cache.get('intent_plan')
         if getattr(model.config,'intensity_policy','off')!='off' and not hasattr(dataset,'intensity_profile'):
             from .intensity import serialize,blend_profile
             dataset.intensity_profile=blend_profile(serialize(self.cache['curve_context'][0].expm1(),song),
@@ -135,8 +174,14 @@ class EventSampler(WindowSampler):
 
     def _reset_query_buffers(self):
         self._decoded_ids=();self._query_ids=()
+        self._committed_query=None
+        self._step_music=None
         self._clock_states=[];self._clocks=[]
         self._tiles=[];self._local_tiles=[];self._token_buffers=None
+        if hasattr(self.model,'hand_memory'):
+            from .hand_timeline import Timeline
+            self._hand_timeline=Timeline(self.codec,self.song.clock)
+            self._hand_buffer=None
 
     def _without_reference(self,ref_end):
         # Keep exactly the history/carry that survived the original token budget.
@@ -180,6 +225,8 @@ class EventSampler(WindowSampler):
             boundary = min(changed)
             self.model.rewind_decode_cache(self.cache, boundary + 1)
             self._decoded_ids = self._decoded_ids[:boundary]
+            if hasattr(self,'_hand_timeline'):
+                del self._hand_timeline.states[boundary:]
             self._layout_mask = None
         self._masked_layout = positions
         self._layout_key = history
@@ -226,6 +273,9 @@ class EventSampler(WindowSampler):
         return fg
 
     def _rewind(self,target):
+        if self._at_committed_query(target):
+            return
+        self._committed_query=None
         for other in (getattr(self,'_reference_free',None), getattr(self,'_layout_free',None)):
             if other is not None:
                 other._rewind(target)
@@ -243,6 +293,19 @@ class EventSampler(WindowSampler):
         retained=min(common,max(0,len(desired)-1))
         self.model.rewind_decode_cache(self.cache,retained+1)
         self._decoded_ids=decoded[:self.cache['decode_state']['length']]
+
+    def _at_committed_query(self,target):
+        saved=getattr(self,'_committed_query',None)
+        return (saved is not None and self.cache.get('decode_state') is saved[1]
+                and saved[1]['length']==len(self.prefix)+len(target) and saved[0]==tuple(target))
+
+    def committed_hands(self,target):
+        self._rewind(target)
+        logits=self._logits(target)
+        # Closing this event also produced the raw distribution for opening
+        # the next one. Its sampling temperature, grammar and RNG still apply.
+        self._committed_query=(tuple(target),self.cache['decode_state'],logits)
+        return self._read_committed_hands(len(self.prefix)+len(target)-1)
     def next(self,target,allowed,*,action=False):
         if getattr(self,'progress',None) is not None:self.progress.pulse()
         if len(target)>=self.max_tokens//2:raise RefreshContext('Component budget reached inside next event')
@@ -265,6 +328,13 @@ class EventSampler(WindowSampler):
         else:
             self._retry_cache_dirty=True
             self.retry_stats['decoder_cache_hits']=self.retry_stats.get('decoder_cache_hits',0)+1
+        if (action and getattr(self, '_capture_hand', False) and target[-1] in self.codec.phases):
+            # A retry tree stores logits only. Rebuild this one query if its
+            # matching decoder state is absent, without consuming another draw.
+            if not cache_miss:
+                self._rewind(target)
+                self._logits(target)
+            self._current_hand_plan = self._read_hand_plan()
         if action:
             generator,temperature,top_p=self.action_generator,self.action_temperature,self.action_top_p
         else:
@@ -303,6 +373,9 @@ class EventSampler(WindowSampler):
                 proposal_logits=logits,allowed=allowed,temperature=temperature,top_p=top_p)
         return token
     def _logits(self,target,*,all_new=False,layout_history=None):
+        if not all_new and layout_history is None and self._at_committed_query(target):
+            return self._committed_query[2]
+        self._committed_query=None
         if layout_history is not None:
             self._update_layout_mask(layout_history)
         ids=(*self.prefix,*target)
@@ -364,7 +437,10 @@ class EventSampler(WindowSampler):
                 self._layout_mask.index_fill_(1, indices, False)
             token_mask = self._layout_mask
         clocks=self._clocks
-        if upload_start<len(ids):
+        if upload_start+1==len(ids):
+            token_ids[0,upload_start].fill_(ids[-1])
+            token_beats[0,upload_start].fill_(clocks[-1])
+        elif upload_start<len(ids):
             token_ids[0,upload_start:len(ids)]=torch.tensor(ids[upload_start:],device=self.device)
             token_beats[0,upload_start:len(ids)]=torch.tensor(clocks[upload_start:],dtype=torch.float32,device=self.device)
         self._query_ids=ids
@@ -372,37 +448,78 @@ class EventSampler(WindowSampler):
             'token_mask':token_mask[:,:len(ids)],'tile_ids_cpu':[self._tiles],'local_tile_ids_cpu':[local_tiles]}
         state=self.cache.get('decode_state') if not self.model.training and not torch.is_grad_enabled() else None
         start=int(state['length']) if state and state['length']<len(ids) else 0
-        if getattr(self.dataset,'intensity_policy','off')!='off':
-            from .intensity import query_indices
-            query.update({k:v[None].to(self.device) for k,v in query_indices(self.song,clocks[start:]).items()})
-            query['curve_query_start']=start
+        if state and start>=len(self.prefix) and start+1==len(ids):
+            query['single_step_token']=ids[-1]
+            query['single_step_clock']=clocks[-1]
+        if hasattr(self,'_hand_timeline'):
+            retained_hand=min(retained,len(self._hand_timeline.states))
+            if self._hand_buffer is None or self._hand_buffer.size(1)<len(ids):
+                from .hand_timeline import WIDTH
+                self._hand_buffer=torch.empty((1,max(self.max_tokens,len(ids)),WIDTH),dtype=torch.int32,device=self.device)
+                retained_hand=0
+            mask=self._masked_layout if layout_history is not None else frozenset()
+            new_rows=self._hand_timeline.extend(ids,retained_hand,mask)
+            if len(new_rows):
+                self._hand_buffer[0,retained_hand:len(ids)].copy_(torch.from_numpy(new_rows),non_blocking=True)
+            query['hand_timeline']=self._hand_buffer[:,start:len(ids)]
+            query['hand_timeline_start']=start
+        query.update(self._music_inputs(clocks,start,query.get('single_step_clock')))
+        query.update(curve_query_start=start,reference_evidence_start=start,paired_music_start=start)
         if getattr(self.dataset,'onset_readout_policy','off') != 'off':
             phase_id=self.codec.ids['[PHASE]']
             query['phase_queries_cpu']=[(0,pos,self._tiles[pos]) for pos in range(start,len(ids)) if ids[pos]==phase_id]
-        if self.dataset._evidence_v2():
-            from .rhythm_structure import local_evidence
-            boundary=max(start,len(self.prefix))
-            pieces=[]
-            if start<len(self.prefix):pieces.append(self.batch['reference_evidence'][:,start:len(self.prefix)])
-            if boundary<len(ids):
-                values=local_evidence(self.dataset._profile(self.song),clocks[boundary:],self.reference['shift'],
-                    start=math.floor(self.cursor)-4,end=self.reference_refresh_beat)
-                pieces.append(torch.as_tensor(values,device=self.device)[None])
-            query['reference_evidence']=torch.cat(pieces,1)
-            query['reference_evidence_start']=start
-        if self.dataset._paired_music():
-            from .music_evidence import paired_music_features
-            boundary=max(start,len(self.prefix));pieces=[]
-            if start<len(self.prefix):pieces.append(self.batch['paired_music_features'][:,start:len(self.prefix)])
-            if boundary<len(ids):
-                values=paired_music_features(self.dataset._profile(self.song),clocks[boundary:],self.reference['shift'],
-                    start=math.floor(self.cursor)-4,end=self.reference_refresh_beat)
-                pieces.append(torch.as_tensor(values,device=self.device)[None])
-            query['paired_music_features']=torch.cat(pieces,1)
-            query['paired_music_start']=start
         logits=self.model.decode(query,self.cache)[0]
         self._decoded_ids=ids
         return logits if all_new else logits[-1]
+
+    def _music_inputs(self,clocks,start,step_clock):
+        # The beat does not advance between the components of a note. Each
+        # sampler owns its reference selection and its one reusable audio row.
+        if step_clock is not None and self._step_music is not None and self._step_music[0]==step_clock:
+            return self._step_music[1]
+        result={}
+        if getattr(self.dataset,'intensity_policy','off')!='off':
+            from .intensity import query_indices
+            result.update({k:v[None].to(self.device) for k,v in query_indices(self.song,clocks[start:]).items()})
+        boundary=max(start,len(self.prefix))
+        if self.dataset._evidence_v2():
+            from .rhythm_structure import local_evidence
+            pieces=[]
+            if start<len(self.prefix):pieces.append(self.batch['reference_evidence'][:,start:len(self.prefix)])
+            if boundary<len(clocks):
+                values=local_evidence(self.dataset._profile(self.song),clocks[boundary:],self.reference['shift'],
+                    start=math.floor(self.cursor)-4,end=self.reference_refresh_beat)
+                pieces.append(torch.as_tensor(values,device=self.device)[None])
+            result['reference_evidence']=torch.cat(pieces,1)
+        if self.dataset._paired_music():
+            from .music_evidence import paired_music_features
+            pieces=[]
+            if start<len(self.prefix):pieces.append(self.batch['paired_music_features'][:,start:len(self.prefix)])
+            if boundary<len(clocks):
+                values=paired_music_features(self.dataset._profile(self.song),clocks[boundary:],self.reference['shift'],
+                    start=math.floor(self.cursor)-4,end=self.reference_refresh_beat)
+                pieces.append(torch.as_tensor(values,device=self.device)[None])
+            result['paired_music_features']=torch.cat(pieces,1)
+        if step_clock is not None:
+            self._step_music=(step_clock,result)
+        return result
+
+    def _read_hand_plan(self):
+        state = self.cache['decode_state']
+        return state['hand']['plan'][0, state['length']-1].detach().float().clone().add_(.5)
+
+    def _read_committed_hands(self,index):
+        from . import hand_timeline as tl
+        state=self.cache['decode_state']
+        snap=self._hand_timeline.states[index]
+        facts=dict(holds=snap.row[tl.N_HOLD],pending_slides=snap.row[tl.WAIT],active_slides=snap.row[tl.TRACE],
+                   sustains=[dict(pad=tl.PADS[pad-1] if pad else None,end_second=end,
+                                  trace_second=None if pad else trace) for pad,trace,end,_,_ in snap.active])
+        for name,col in (('previous_second',tl.PREVIOUS),('return_second',tl.RETURN)):
+            if snap.row[col]:
+                facts[name]=self._hand_timeline.states[snap.row[col]-1].second
+        return (state['hand']['plan'][0,index].detach().float().clone().add_(.5),
+                state['hand_memory']['logits'][0,index].detach().float().clone(),snap.row,facts)
 
     def _append_single_beat_tiles(self, missing):
         tiles = [self.dataset.tile(self.song, anchor) for anchor in missing]
@@ -451,7 +568,29 @@ class EventSampler(WindowSampler):
         if not offset:return self.reject_free(ids)
         if list(ids[:offset])!=self._retry_base[-offset:]:return False
         return self._fixed_retry_tree.reject(ids[offset:])
+    def _time_beat(self, time):
+        split = time.index(self.codec.phase_id)
+        return Fraction(int(''.join(self.codec.digits[i] for i in time[1:split]))) + self.codec.phases[time[-1]]
+
+    def _sample_time(self, target, after, end, bounds, fg):
+        lower, upper = bounds if bounds else (after, end)
+        time = []
+        while not time or time[-1] not in self.codec.phases:
+            choices = self.codec.time_choices(time, lower, upper)
+            self._audit_grammar = self.codec.time_choices(time, after, end) if bounds and self._probability else choices
+            allowed = fg.filter_time_choices(choices,time,lower,upper) if fg is not None else choices
+            if not time and (bounds or not getattr(self,'retry_allow_eos',True)) and self.codec.at_id in choices:
+                allowed = tuple(t for t in allowed if t != self.codec.eos_id)
+            self._free_choices = allowed
+            token = self.next(target+time, allowed)
+            time.append(token)
+            if token == self.codec.eos_id:
+                break
+        return time
+
     def propose(self,target,after,end,fixed=None):
+        self._capture_hand = hasattr(getattr(self, 'model', None), 'hand_plan')
+        self._current_hand_plan = None
         if getattr(self,'record_probabilities',False):
             from .probability_audit import EventProbability
             self._probability=EventProbability()
@@ -463,6 +602,10 @@ class EventSampler(WindowSampler):
         scope=(tuple(target),after,end)
         self._retry_offset=0;self._retry_base=list(target)
         self._retry_cache_dirty=False;self._retry_condition=True
+        if fixed is not None:
+            # An audited scaffold reads the final prefix token again along
+            # with every forced timing token in a single multi-token query.
+            self._committed_query=None
         self._rewind(target)
         fg=self._forward_guard()
         # A compact Tap such as "12" is one text atom but two note heads.
@@ -470,19 +613,32 @@ class EventSampler(WindowSampler):
         if fixed is None:
             if scope!=getattr(self,'_retry_scope',None):
                 self._retry_tree=RejectedEventTree();self._retry_scope=scope
+                self._gap_bounds=None
             guidance=getattr(self,'condition_guidance',None)
             if guidance is not None:
                 self._peak_context=guidance.timing(after,end)
-            time=[]
-            while not time or time[-1] not in self.codec.phases:
-                grammar_allowed=self.codec.time_choices(time,after,end)
-                self._audit_grammar=grammar_allowed
-                allowed=fg.filter_time_choices(grammar_allowed,time,after,end) if fg is not None else grammar_allowed
-                if not time and not getattr(self,'retry_allow_eos',True) and self.codec.at_id in grammar_allowed:
-                    allowed=tuple(t for t in allowed if t!=self.codec.eos_id)
-                self._free_choices=allowed
-                token=self.next(target+time,allowed);time.append(token)
-                if token==self.codec.eos_id:self._finish_probability();return time
+            bounds = getattr(self,'_gap_bounds',None)
+            time = self._sample_time(target, after, end, bounds, fg)
+            recovery = getattr(self, 'gap_recovery', None)
+            if recovery is not None and bounds is None:
+                proposed = None if time == [self.codec.eos_id] else self._time_beat(time)
+                prefix = getattr(self._active_guard,'prefix', ())
+                occupied = max((finish for _, _, finish, sustained in prefix if sustained), default=0.)
+                bounds = recovery.window(after, proposed, end, occupied)
+                if bounds:
+                    choices = self.codec.time_choices([], *bounds)
+                    available = fg.filter_time_choices(choices, [], *bounds) if fg is not None else choices
+                    if self.codec.at_id in available:
+                        recovery.record(after, proposed, bounds, end)
+                        self._gap_bounds = bounds
+                        self._retry_tree = RejectedEventTree()
+                        self._rewind(target)
+                        if self._probability is not None:
+                            self._probability = EventProbability()
+                        time = self._sample_time(target, after, end, bounds, fg)
+            if time==[self.codec.eos_id]:
+                self._finish_probability()
+                return time
         else:
             time=self.codec._time(fixed.beat)
             fixed_scope=(*scope,fixed.beat,wanted)
@@ -490,10 +646,9 @@ class EventSampler(WindowSampler):
                 self._fixed_retry_tree=RejectedEventTree();self._fixed_retry_scope=fixed_scope
             self._retry_offset=len(time);self._retry_base.extend(time)
             self._forced_time_probability(target,time,after,end)
-        split=time.index(self.codec.phase_id)
-        event_beat=fixed.beat if fixed is not None else (
-            Fraction(int(''.join(self.codec.digits[i] for i in time[1:split])))+self.codec.phases[time[-1]])
-        out=list(time);used=set();atom=[];count=0;completed_atoms=[]
+        event_beat=fixed.beat if fixed is not None else self._time_beat(time)
+        out=_PlannedTokens(time) if self._capture_hand else list(time)
+        used=set();atom=[];count=0;completed_atoms=[]
         while True:
             rejected_closures=[]
             if not atom:
@@ -505,6 +660,7 @@ class EventSampler(WindowSampler):
                         self._probability.record(logits,self.codec.event_end_id,
                             (*self.codec.kind_ids,self.codec.event_end_id),role='configuration',forced=True)
                     self._finish_probability()
+                    if self._capture_hand:out.hand_probabilities=self._current_hand_plan
                     out.append(self.codec.event_end_id);return out
                 uncond_free=tuple(self.codec.kind_ids)+((self.codec.event_end_id,) if count else ())
                 uncond_allowed=tuple(self.codec.kind_ids)+((self.codec.event_end_id,) if count and wanted is None else ())
@@ -542,7 +698,10 @@ class EventSampler(WindowSampler):
                 body=''.join(self.codec.tokens[t][2:] for t in atom if self.codec.tokens[t].startswith('V:'))
                 raise GridDurationRejected(event_beat,body,completed_atoms=completed_atoms,
                                            pulse=_duration_head_pulse(self.codec,atom))
-            if token==self.codec.event_end_id:self._finish_probability();return out
+            if token==self.codec.event_end_id:
+                self._finish_probability()
+                if self._capture_hand:out.hand_probabilities=self._current_hand_plan
+                return out
             atom.append(token)
             if token==self.codec.end_note_id:
                 rendered=render_atom([self.codec.tokens[t] for t in atom])
@@ -679,25 +838,49 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
         and not sampling_policy['fully_greedy'])
     args._candidate_audit_active=candidate_count>1
     sampler_options={}
+    from .intent_policy import POLICY as INTENT_POLICY
+    intent_mode = getattr(args, 'intent_mode', 'auto')
+    checkpoint_intent = getattr(config, 'intent_policy', 'off')
+    if intent_mode == 'auto' and checkpoint_intent == INTENT_POLICY:
+        # This mapping caches the first plan across all samplers in this run.
+        # Intent sampling derives its own stream without advancing timing or action RNG.
+        sampler_options['intent_options'] = dict(
+            intent_mode='soft', intent_seed=rng.initial_seed() ^ 0xA0761D6478BD642F,
+            intent_song_keys=[audio.identity.get('audio_sha256') or ''],
+            intent_track_execution=True)
     if sampling_policy['rng_policy']=='separate_timing_action_v1':
         # Keep both streams alive across context refreshes and conflict retries.
         action_seed=rng.initial_seed() ^ 0x9E3779B97F4A7C15
         sampler_options['action_generator']=torch.Generator(device=device).manual_seed(action_seed)
     omitted_history=frozenset()
+    gap_recovery = None
+    if getattr(args,'recover_music_gaps',False):
+        from .gap_recovery import MusicGapRecovery
+        gap_recovery = MusicGapRecovery(song)
 
     def make_sampler(history, *, trial_rng=None, extra_omissions=frozenset()):
         boundary=history[-1].beat-dataset.history_beats if history else Fraction(0)
         omissions=frozenset(beat for beat in omitted_history | extra_omissions if beat>=boundary)
-        options=dict(sampler_options) if trial_rng is None else {}
+        options=dict(sampler_options)
+        if trial_rng is not None:
+            options.pop('action_generator', None)
         if omissions:
             options['history_exclude']=omissions
         value=EventSampler(model,dataset,song,history,device,rng if trial_rng is None else trial_rng,args,**options)
+        value.gap_recovery = gap_recovery
         if event_rank_policy=='music_plan_v1' and (args.candidates>1 or getattr(args,'self_refine','off')!='off'
                                                  or enable_configuration_recovery):
             from .music_rank import prepare_song
             prepare_song(value,dataset,song)
         value.retry_stats=retry_stats
         return value
+
+    hand_records = {} if hasattr(model, 'hand_plan') else None
+    committed_hands = {} if hasattr(model,'hand_memory') else None
+    def record_hand(point, encoded):
+        values = getattr(encoded, 'hand_probabilities', None)
+        if values is not None:
+            hand_records[point.beat] = (point, point.note_text, values)
 
     while not done:
         progress.position(clock,points[-1].beat if points else Fraction(0),audio.duration_sec,events=len(points))
@@ -947,6 +1130,11 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
         if args.max_events and len(points)>=args.max_events:raise ValueError('max_events would truncate the chart; increase the limit')
         # Alternatives may have changed decoder KV: retain only the unchanged prefix.
         points.append(point)
+        if hand_records is not None:record_hand(point,encoded)
+        if committed_hands is not None and not (history_edited or accepted_omissions):
+            actual=[*target,*encoded]
+            previous=points[-2] if len(points)>1 else None
+            committed_hands[point.beat]=(point,point.note_text,previous,sampler.committed_hands(actual))
         progress.position(clock,point.beat,audio.duration_sec,events=len(points))
         if recovery.commit(point.beat):release_trials.clear();native_memo.clear()
         if history_edited or accepted_omissions:
@@ -967,27 +1155,23 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
     from .self_refine import refine_worst_spans
     def _refine_sampler(history):
         value=EventSampler(model,dataset,song,history,device,rng,args,**sampler_options)
+        value.gap_recovery = gap_recovery
         value.retry_stats=retry_stats
         return value
     if getattr(args,'self_refine','off')!='off':
         progress.update(force=True,stage='refining')
     points,guard,self_refine_report=refine_worst_spans(points,guard,args=args,song=song,tempo=tempo,
         first=first,end=end,make_sampler=_refine_sampler,new_guard_fn=_new_guard,
-        check_window=_check_window,guard_options=tail_settings,bypassed_events=bypassed_events)
+        check_window=_check_window,guard_options=tail_settings,bypassed_events=bypassed_events,
+        **({'record_hand':record_hand} if hand_records is not None else {}))
     progress.update(force=True,stage='exporting',events=len(points))
     from .tail_guard import cleanup
     points,tail_report=cleanup(points,tempo,first,guard)
     export_end=Fraction(math.ceil(end*config.ticks_per_beat),config.ticks_per_beat)
-    text,_=compile_event_points(points,tempo_changes=[t for t in tempo if t.beat<=end],bpm=tempo[0].bpm,
+    output=write_generated_chart(args.output, points, package_audio=audio_path if getattr(args, "song_package", False) else None,tempo_changes=[t for t in tempo if t.beat<=end],bpm=tempo[0].bpm,
         first=first,end_beat=export_end,title=chart_meta['title'],artist=chart_meta['artist'],
         designer=chart_meta['designer'],difficulty=chart_meta['difficulty'],
         level=chart_meta['level_label'],strict_notes=False,explicit_taps=True)
-    output = Path(args.output).resolve()
-    output.parent.mkdir(parents=True, exist_ok=True)
-    if getattr(args, 'song_package', False):
-        from .song_package import export_track
-        export_track(audio_path, output.parent)
-    output.write_text(text, encoding='utf-8')
     report=dict(family='chart_composer_v2',sequence_policy=config.sequence_policy,eos_policy='actual_chart_end_only',
         checkpoint=str(args.checkpoint),audio=str(audio_path),output=str(output),seed=args.seed,
         level=args.level,level_label=chart_meta['level_label'],title=chart_meta['title'],
@@ -1018,6 +1202,62 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
         rhythm_structure=_reference_report(dataset.structure_policy,references,
                                            requested=requested_selection,selection=dataset.reference_selection))
     report['cpu_runtime']=getattr(args,'cpu_runtime',None)
+    if hand_records is not None:
+        from .hand_plan import trace
+        post=_committed_readouts(points,committed_hands,_refine_sampler) if committed_hands is not None else None
+        vectors=[];origins=[]
+        for index, point in enumerate(points):
+            if post is not None:
+                vectors.append(post[index][0])
+                origins.append(post[index][-1])
+                continue
+            saved = hand_records.get(point.beat)
+            if saved is not None and saved[0] is point and saved[1] == point.note_text:
+                vectors.append(saved[2]);origins.append('sampled')
+            else:
+                # Native repair/cleanup may synthesize an event. Identify this
+                # forced beat explicitly; its notes never enter the prediction.
+                replay = make_sampler(points[:index])
+                replay._logits(model.codec._time(point.beat))
+                vectors.append(replay._read_hand_plan());origins.append('repair_replay')
+        values = torch.stack(vectors).cpu().tolist() if vectors else []
+        # The first weak teacher was measured on short rim episodes clear of
+        # sustained actions. Do not report its side estimate under a live hold
+        # (or a pending/active slide) as though it had the same coverage.
+        from bisect import bisect_left, bisect_right
+        from maichart.generation.event_compile import expand_compact_taps, _split_top_level_slashes
+        from maichart.generation.sustain_state import SustainStateIndex
+        markers = (SustainStateIndex(points,tempo,first).markers
+                   if any('[' in pt.note_text for pt in points) else [])
+        starts = sorted(m['second'] for m in markers)
+        ends = sorted(m['end_second'] for m in markers)
+        events = []
+        for point,origin,vector in zip(points,origins,values,strict=True):
+            second = clock.at(point.beat)
+            clear = bisect_right(starts,second+1e-7) == bisect_left(ends,second-1e-7)
+            notes = '/'.join(token for atom in _split_top_level_slashes(point.note_text)
+                             for token in expand_compact_taps(atom))
+            events.append(dict(beat=str(point.beat),second=second,notes=notes,origin=origin,
+                               prediction=trace(vector,notes,supported_context=clear)))
+        report['hand_predictions'] = dict(policy=config.hand_plan_policy,
+            chart_file_sha256=hashlib.sha256(output.read_bytes()).hexdigest(),
+            source='model_before_layout', confidence_basis='agreement_with_algorithmic_training_targets',
+            events=events)
+        if post is not None:
+            from .hand_memory import FEEDBACK, report as describe_readout
+            host=torch.stack([entry[1] for entry in post]).cpu() if post else []
+            for event,logits,(_,_,row,facts,origin) in zip(events,host,post,strict=True):
+                event['after_layout']=dict(origin=origin,actions=describe_readout(logits,torch.tensor(row),getattr(model,'hand_qualified',())),
+                    **facts)
+            report['hand_predictions'].update(source='model_before_and_after_layout',after_layout_basis='ordinal_weak_teacher_uncalibrated',
+                after_layout_scope='tap_hold_touch_heads_and_joint_edges',qualified_fields=list(getattr(model,'hand_qualified',())),
+                feedback_enabled=config.hand_plan_policy==FEEDBACK and not getattr(args,'no_hand_memory_feedback',False))
+    intent_plan = sampler_options.get('intent_options', {}).get('intent_plan')
+    report['phrase_intent'] = dict(requested=intent_mode, policy=checkpoint_intent,
+        status='off' if intent_plan is None else 'selected' if intent_plan.strength > 0 else 'abstained')
+    if intent_plan is not None:
+        report['phrase_intent'].update(intent_plan.diagnostics)
+        report['phrase_intent'].update(intent_plan.execution_diagnostics())
     report['reference_strength']=getattr(args,'reference_strength',1.)
     report['recent_configuration_strength']=getattr(args,'recent_configuration_strength',1.)
     guidance=getattr(song,'_condition_guidance',None)
@@ -1025,6 +1265,9 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
         guidance.report() if guidance is not None else dict(policy='off',manual={})))
     if report['cpu_runtime'] is not None:report['cpu_runtime']['actual_threads']=torch.get_num_threads()
     report['acceleration']=getattr(getattr(model,'_decoder_runtime',None),'report',None)
+    if gap_recovery is not None:
+        report['music_gap_recovery'] = dict(policy='active_music_v1', count=len(gap_recovery.corrections),
+            candidate_retries=gap_recovery.corrections)
     report['candidate_probability_audit']=dict(requested=bool(getattr(args,'record_candidate_probabilities',False)),
         status='recorded' if getattr(args,'record_candidate_probabilities',False) and phrase_count else
             'no_trial_competition' if getattr(args,'record_candidate_probabilities',False) else 'disabled',
@@ -1088,5 +1331,5 @@ def _reference_report(policy,references,*,requested='auto',selection='model'):
 
 def _generation_settings(args,device):
     keys=('level','seed','temperature','top_p','action_temperature','action_top_p','onset_strength','reference_selection','reference_strength','recent_configuration_strength','intensity_curve','intensity_strength','intercept_tap_on_slide','tap_on_slide_threshold_ms','intercept_slide_head_tap','touch_reachability_policy','touch_cohold_radius','forward_feasibility','forward_tap_on_slide_ms','self_refine','candidates','phrase_search','phrase_rank_policy','phrase_beats','phrase_commit_beats','cpu_threads','device','cache_dir',
-        'window_retries','rollback_windows','exhaustion_policy','max_events','condition','radar_style_guidance','eos_suppression','bpm','first','tempo_map','meter_map','tempo_detection','tempo_octave_policy','downbeat_alignment','record_candidate_probabilities','configuration_recovery','audio_device','inference_backend')
+        'window_retries','rollback_windows','exhaustion_policy','max_events','condition','radar_style_guidance','eos_suppression','recover_music_gaps','bpm','first','tempo_map','meter_map','tempo_detection','tempo_octave_policy','downbeat_alignment','record_candidate_probabilities','configuration_recovery','audio_device','inference_backend','intent_mode')
     return {**{key:getattr(args,key,None) for key in keys},'effective_device':str(device)}

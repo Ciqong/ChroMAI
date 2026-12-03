@@ -192,7 +192,7 @@ def trial_search(sampler, target, prefix, guard, primary, *, args, song, tempo,
     """Run speculative branches while preserving the caller's retry ownership."""
     names=('_retry_scope','_retry_base','_retry_tree','_retry_condition','_retry_cache_dirty',
            '_fixed_retry_scope','_fixed_retry_tree','_retry_offset',
-           'proposal_scope','_free_choices','_active_guard')
+           'proposal_scope','_free_choices','_active_guard','_gap_bounds')
     saved={name:deepcopy(getattr(sampler,name)) for name in names if hasattr(sampler,name)}
     probability=getattr(sampler,'last_probability_event',None)
     try:
@@ -545,7 +545,8 @@ def write_previews(output, number, prefix, trials, evidence, song, tempo, level)
         text, _ = compile_event_points(points, tempo_changes=[t for t in tempo if t.beat <= finish],
             bpm=tempo[0].bpm, first=song.clock.seconds[0], end_beat=finish,
             title=f'{song.song_id} 候选片段 {number+1}-{index+1}', level=str(level),
-            designer='Composer v2 partial trial', strict_notes=False, explicit_taps=True)
+            designer='Composer v2 partial trial', strict_notes=False, explicit_taps=True,
+            player_compatible=True, build_ir=False)
         path = directory / f'trial_{number+1:06d}_{index}_{snapshot}.txt'
         with path.open('x',encoding='utf-8') as handle:handle.write(text)
         evidence['candidates'][index]['path'] = str(path.resolve())

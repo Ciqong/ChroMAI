@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ChroMAI"
-version = "1.0.0"
+version = "1.0.1"
 description = "ChroMAI: audio-conditioned maimai chart research framework with Simai generation."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -63,6 +63,7 @@ music-structure = [
 [project.scripts]
 chromai = "maichart.cli:main"
 chromai-webui = "maichart.webui.server:main"
+chromai-hand-preview = "maichart.legacy_hands.preview:main"
 maichart = "maichart.cli:main"
 maichart-train = "maichart.training.train_generator:main"
 maichart-generate = "maichart.generation.cli:main"

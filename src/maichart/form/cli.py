@@ -355,7 +355,8 @@ def main(argv=None):
     report['export_timing'] = export_timing
     text,_=compile_event_points(points,tempo_changes=tempo,first=first,end_beat=export_end,
                                 title=chart.title if chart else Path(args.audio).stem,
-                                level=chart.level if chart else str(condition.level),difficulty=args.difficulty)
+                                level=chart.level if chart else str(condition.level),difficulty=args.difficulty,
+                                player_compatible=True,build_ir=False)
     output.write_text(text,encoding='utf-8')
     report_path=output.with_suffix('.form.json')
     report_path.write_text(json.dumps(report,ensure_ascii=False,indent=2,default=lambda value:list(value) if isinstance(value,(set,frozenset)) else str(value)),encoding='utf-8')

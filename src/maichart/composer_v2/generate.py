@@ -14,7 +14,7 @@ import torch
 
 from maichart.event_timing import EventPoint, EventTempo
 from maichart.tempo_clock import TempoClock
-from maichart.generation.event_compile import compile_event_points
+from .song_package import write_generated_chart
 from maichart.composer.guard import EventGuard
 from .checkpoint import read, inspect_payload
 from .codec import ComponentCodec
@@ -31,13 +31,17 @@ def parser():
     result = argparse.ArgumentParser(description=__doc__)
     for name in ('checkpoint', 'audio', 'output'):
         result.add_argument('--' + name, required=True)
-    result.add_argument('--song-package', action='store_true', help='Export matching track audio beside maidata.txt')
+    result.add_argument('--song-package', action='store_true', help='Export a playable maidata.txt and track audio, preserving a custom output name')
     result.add_argument('--cache-dir', default='cache/chart_composer_v2')
     result.add_argument('--bpm', type=float, default=None, help='Omit to detect tempo changes automatically; use --tempo-map for an explicit clock')
     result.add_argument('--first', type=float, default=None, help='Omit to detect beat phase; explicit zero is preserved')
     result.add_argument('--level', type=float, default=13.)
+    result.add_argument('--recover-music-gaps', action='store_true',
+        help='Resample an interior timing jump across sustained musical activity')
     result.add_argument('--eos-suppression', action='store_true',
                         help='Reduce premature EOS on continuous-event checkpoints and fade the bias near the audio end')
+    result.add_argument('--no-hand-memory-feedback',action='store_true',
+                        help='同一检查点只读出手顺，关闭新版记忆对配置的反馈，便于同种子对照')
     result.add_argument('--title', default=None, help='Chart title; omitted reads audio tags or falls back to audio filename')
     result.add_argument('--artist', default=None, help='Track artist; omitted reads audio tags; empty string clears')
     result.add_argument('--designer', default=None, help='Chart designer credit; omitted uses Composer v2 default')
@@ -81,6 +85,8 @@ def parser():
         help='auto: layout on continuous models, event on window models; layout: compare configurations on shared timings; hybrid: shared beat with free cardinality (+ joint branch at 4); joint: compare timing and configuration; event: fast single-event trials')
     result.add_argument('--phrase-rank-policy', choices=('auto',*RANK_POLICIES), default='auto',
         help='auto: music_flow_v1 on continuous models and comfort_v1 on window models; music_flow_v1 compares selected attacks and relative accents; music_plan_v1 also compares predicted local motions')
+    result.add_argument('--intent-mode', choices=('auto', 'off'), default='auto',
+        help='Use the checkpoint’s learned phrase intent when available, or disable it for a comparison run')
     result.add_argument('--phrase-beats',type=float,default=GENERATION_DEFAULTS['phrase_beats'])
     result.add_argument('--phrase-commit-beats',type=float,default=GENERATION_DEFAULTS['phrase_commit_beats'])
     result.add_argument('--count', type=int, default=GENERATION_DEFAULTS['count'], help='Number of complete charts with independent consecutive seeds')
@@ -97,7 +103,7 @@ def parser():
     result.add_argument('--audio-device', choices=AUDIO_DEVICES, default='auto',
                         help='MERT device; auto prefers CUDA, then OpenVINO Intel GPU/NPU, then CPU')
     result.add_argument('--inference-backend', choices=('auto','torch','openvino-cpu','openvino-gpu'), default='auto',
-                        help='Incremental decoder backend; auto benchmarks available backends once')
+                        help='auto uses validated CUDA graphs on NVIDIA or compares available CPU/OpenVINO backends')
     result.add_argument('--cpu-threads', type=int, default=GENERATION_DEFAULTS['cpu_threads'],
                         help='CPU operator threads per process; 0 automatically budgets across parallel charts')
     result.add_argument('--max-events', type=int, default=0)
@@ -125,18 +131,27 @@ def parser():
     return result
 
 
+@lru_cache(maxsize=256)
+def _choice_ids(device, choices):
+    return torch.tensor(choices, dtype=torch.long, device=device)
+
+
 def _sample(logits, allowed, generator, temperature, top_p):
-    allowed = sorted(set(allowed))
+    allowed = tuple(sorted(set(allowed)))
     if not allowed:
         raise ValueError('Component grammar has no legal continuation')
     if len(allowed) == 1:
         return allowed[0]
-    allowed = torch.as_tensor(allowed, dtype=torch.long, device=logits.device)
+    allowed = _choice_ids(logits.device, allowed)
     values = logits.index_select(0,allowed).float()
-    if not torch.isfinite(values).all():
-        raise ValueError('Nonfinite component logits')
+    valid = torch.isfinite(values).all()
     if temperature == 0:
-        return int(allowed.gather(0,values.argmax().reshape(1)).item())
+        token = int(torch.where(valid, allowed.gather(0,values.argmax().reshape(1)), -1).item())
+        if token >= 0:
+            return token
+        raise ValueError('Nonfinite component logits')
+    if not valid:
+        raise ValueError('Nonfinite component logits')
     probabilities = torch.softmax(values / temperature, dim=-1)
     probabilities, order = torch.sort(probabilities, descending=True)
     keep = probabilities.cumsum(-1) - probabilities < top_p
@@ -393,10 +408,8 @@ def _sampling_policy(args):
 def generate(args, *, model_override=None, payload_override=None, audio_store_override=None, prepared_override=None):
     from .generation_progress import get_progress
     if getattr(args, 'song_package', False):
-        from .song_package import track_path
-        if Path(args.output).name != 'maidata.txt':
-            raise ValueError('--song-package requires an output named maidata.txt')
-        track_path(args.audio, Path(args.output).parent)
+        from .song_package import package_paths
+        package_paths(args.audio, args.output, check=True)
     progress=get_progress(args)
     progress.update(force=True,stage='loading_checkpoint' if payload_override is None else 'generating')
     strength=getattr(args,'intensity_strength',1.)
@@ -443,6 +456,8 @@ def generate(args, *, model_override=None, payload_override=None, audio_store_ov
     config = ComposerV2Config.from_dict(inspected['model_config'])
     if getattr(args,'eos_suppression',False) and config.sequence_policy!='continuous_events_v1':
         raise ValueError('提前结束抑制仅适用于连续事件检查点')
+    if getattr(args,'recover_music_gaps',False) and config.sequence_policy!='continuous_events_v1':
+        raise ValueError('修复曲中长空白仅适用于连续事件检查点')
     if getattr(args,'radar_style_guidance',False):
         from .condition_guidance import validate as validate_guidance
         validate_guidance(True,config.sequence_policy,config.condition_policy)
@@ -498,6 +513,8 @@ def generate(args, *, model_override=None, payload_override=None, audio_store_ov
     model = model_override if model_override is not None else ComposerV2(config, codec)
     if model_override is None:
         model.load_state_dict(payload['model_state_dict'], strict=True)
+    if hasattr(model,'hand_memory'):
+        model.hand_qualified=tuple(payload.get('hand_memory_qualified',()))
     model = model.to(device).eval()
     from .inference_runtime import configure_model
     configure_model(model, args, device)
@@ -609,16 +626,10 @@ def generate(args, *, model_override=None, payload_override=None, audio_store_ov
         difficulty=difficulty,
         default_designer='Composer v2',
     )
-    text, _ = compile_event_points(points, tempo_changes=output_tempo, bpm=bpm,
+    output = write_generated_chart(args.output, points, package_audio=audio_path if getattr(args, "song_package", False) else None, tempo_changes=output_tempo, bpm=bpm,
         first=first, end_beat=export_end, title=chart_meta['title'],
         artist=chart_meta['artist'], designer=chart_meta['designer'],
         difficulty=chart_meta['difficulty'], level=chart_meta['level_label'], strict_notes=False, explicit_taps=True)
-    output = Path(args.output).resolve()
-    output.parent.mkdir(parents=True, exist_ok=True)
-    if getattr(args, 'song_package', False):
-        from .song_package import export_track
-        export_track(audio_path, output.parent)
-    output.write_text(text, encoding='utf-8')
     metadata = dict(family='chart_composer_v2', checkpoint=str(Path(args.checkpoint).resolve()),
         checkpoint_info=checkpoint_info,cpu_runtime=args.cpu_runtime,
         acceleration=getattr(getattr(model,'_decoder_runtime',None),'report',None),

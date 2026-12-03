@@ -1,10 +1,38 @@
 # ChroMAI
 
+**技术交流 QQ 群：1130170162**
+
 **ChroMAI** 是基于 **Composer v2（`chart_composer_v2`）** 连续事件流架构的 maimai DX 谱面生成与训练工具。直接从音乐音频续写完整 Simai 谱面（`maidata.txt`），支持自动变速识别与节拍校准、拍内声学起音参考、实时物理无理（Muri）检查与回退修复，并内置网页端谱面预览播放器。
+
+## 关于项目开放策略的说明
+
+> 今后的开发分支将不再公开前沿模型权重，也不再公开未经特殊处理的原始权重。
+
+我始终反对以任何形式滥用生成式 AI 及其产出，也反对将全部或部分由 AI 生成的作品冒充为纯人工创作。
+
+近期发现的滥用行为，以及围绕生成式 AI 的相关争议，促使我重新审视 ChroMAI 的开放策略。模型权重公开后，我难以有效约束其后续使用与传播。部分实际用途已经偏离了我发起这一项目的初衷。
+
+基于上述原因，我决定调整此前以开源为优先的方针。ChroMAI 框架将继续开源，新一代模型的对外开放范围将大幅收紧。新一代模型的权重及其配套训练工作流，均不会以任何形式公开。
+
+作为一名有多年创作经验的谱师和长期参与舞萌 DX 社区的玩家，我最初发起 ChroMAI，仅为探索谱面生成技术的边界。经过审慎考虑，我已调整 ChroMAI 后续的研究重心。
+
+## 项目文档
+
+[Levare v1 和 Composer v2 有什么区别？](docs/explanations/LEVARE_AND_COMPOSER_V2_ZH.md) · 两个模型族的共同设计、构思流程与改稿机制
 
 [Composer v2 架构说明：时间表示、训练与连续事件生成](docs/explanations/CHROMAI_COMPOSER_V2_ARCHITECTURE_AND_TIMING_ZH.md)
 
+[自回归音游谱面生成避坑指南](docs/explanations/AUTOREGRESSIVE_CHART_GENERATION_PITFALLS_ZH.md) · 从 Event 系列到 Composer v2 的实际故障与排查方法
+
 [近期更新 · 盘面走势、Slide 轨迹与局部变速](docs/explanations/COMPOSER_V2_GEOMETRY_AND_TIMING_ZH.md)
+
+[查看乐句手顺与启用下一组动作预判（实验）](docs/explanations/COMPOSER_V2_HAND_PLAN_ZH.md)
+
+[训练手顺读出与反馈、预计算缓存及短训结果](docs/explanations/COMPOSER_V2_HAND_MEMORY_DESIGN_ZH.md)
+
+**单独查看谱面手顺**　双击 [启动手顺预览.bat](启动手顺预览.bat)，选择歌曲文件夹或 Simai 谱面、难度，点击「计算并预览」。默认地址为 `http://127.0.0.1:17868/`。「手顺标注」以蓝、橙表示左、右手，证据不足时保留音符原色，盘面下方显示置信等级。切到「方案着色」可在同一拍位对照连扫与分段两种候选。批量导出标注可用 `python -m maichart.legacy_hands.batch 谱面目录 --slot 5 --mode labels --output hands.sqlite`。置信等级是候选比较得出的启发式结果，缺标记为 `hand: null`，尚未用真人手元校准。
+
+播放器支持慢放、逐帧和手部轨迹，手顺计算使用 CPU。原生音符着色使用带手色接口的 MiaView，普通版可查看原谱和轨迹。迁移到另一台电脑时可复制完整的 `webui_workspace/preview_runtime/miaview` 目录以保留手色版。[手色渲染器源码补丁及构建方法](tools/miaview_hand_colors/README.md)
 
 ---
 
@@ -75,13 +103,13 @@ python -m maichart.webui.server --host 127.0.0.1 --port 7860
 1. 点击页面底部的 **「生成谱面」** 按钮，右侧「任务状态」面板会实时显示已生成的事件数与当前拍位。
 2. 生成完成后：
    - **在线预览**：直接展开生成页最上方的 **「PREVIEW · 谱面预览」**，即可在浏览器中同步播放音频与生成的谱面（首次展开若未安装本地预览资源，点击「下载预览播放器」即可自动配置）。
-   - **获取谱面文件**：WebUI 会为每张生成成功的 Composer v2 谱面建立独立目录，自动放入 `maidata.txt` 和 `track.mp3`、`track.wav` 或 `track.ogg`。这三种输入格式保留原音频，其他格式通过 FFmpeg 转为 WAV。批量生成时，每张谱都有自己的完整目录。页面顶部的「生成历史」可以重新打开结果，重启后仍可查看。
+   - **获取谱面文件**：WebUI 会为每张生成成功的 Composer v2 谱面建立独立目录，自动放入 `maidata.txt` 和 `track.mp3`、`track.wav` 或 `track.ogg`。这三种输入格式保留原音频，其他格式通过 FFmpeg 转为 WAV。保留自定义输出文件名时，原文件照常生成，旁边的 `song_package/` 子目录包含可直接导入的标准谱面包。批量生成时，每张谱都有自己的完整目录。页面顶部的「生成历史」可以重新打开结果，重启后仍可查看。
 
 ---
 
 ## 二、 WebUI 界面与核心参数说明
 
-顶部导航包含三个主工作区：**生成谱面**、**训练模型**、**训练素材**。完整细节可参阅 [`docs/explanations/COMPOSER_V2_WEBUI_ZH.md`](docs/explanations/COMPOSER_V2_WEBUI_ZH.md)。
+顶部导航包含四个主工作区：**生成谱面**、**批量生成**、**训练素材**、**训练模型**。完整细节可参阅 [Composer v2 WebUI 指南](docs/explanations/COMPOSER_V2_WEBUI_ZH.md)。
 
 ### 1. 生成谱面（Composer v2 常用控制）
 
@@ -107,7 +135,15 @@ python -m maichart.webui.server --host 127.0.0.1 --port 7860
 
 ---
 
-### 2. 训练模型（自己从头训练或用个人谱面库微调）
+### 2. 批量生成与保存预设
+
+打开「批量生成」，填入共用的 Composer v2 模型路径，再导入多首音频或粘贴路径。可以从「生成谱面」复制设置作为基准，也可以在批量页直接编辑。
+
+「保存预设」只保存勾选的参数。例如把目标等级、采样温度和生成张数分别存成「高难」「稳健」「多候选」，再按需叠加。列表越靠下的预设优先级越高。单曲预设覆盖全批设置，单曲手动参数优先级最高。移除单曲手动参数即可恢复继承。预设保存在当前浏览器，也可在「生成谱面」页应用。
+
+开始前可以点「核对参数」查看每首歌实际生效的设置。提交时固定本批参数，并按队列逐首生成。一首失败会保留报错，队列继续处理后面的歌曲。已完成的谱面可以直接打开预览。
+
+### 3. 训练模型（自己从头训练或用个人谱面库微调）
 
 如果你想用自己的谱面数据集训练新模型，或在已有模型基础上微调（`finetune`）：
 

@@ -7,6 +7,7 @@ import gc
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import random
 import shutil
@@ -15,12 +16,13 @@ import time
 import numpy as np
 import torch
 from torch.utils.data import DataLoader
+from .batching import compatible_contract
 from .checkpoint import FAMILY,SCHEMA,read,save,save_epoch_snapshot,inspect_payload
 from .codec import ComponentCodec
 from .data import (AUDIO_LOCAL_BATCH_ORDER, GLOBAL_BATCH_ORDER, ComposerV2Dataset,
                    collate_composer_v2, LengthBucketBatchSampler)
 from .conditions import LEVEL_ONLY,RADAR_STYLE,POLICIES,condition_contract,policy_from_config
-from . import chart_dialect, learning_rate, timing_recovery, spatial_policy
+from . import chart_dialect, hand_plan, intent_policy, learning_rate, timing_recovery, spatial_policy
 from .defaults import AUDIO_WRITING_POLICIES
 from .defaults import (
     FINETUNE_SCOPE_CHOICES, FUTURE_CONFIGURATION_CHOICES, FUTURE_CONFIGURATION_POLICY, configuration_view_fraction,
@@ -83,9 +85,15 @@ def parser():
     result.add_argument('--future-configuration-weight', type=float,
                         help=f'Weight of the ordered future chart objective (default {FUTURE_CONFIGURATION_WEIGHT})')
     result.add_argument('--finetune-scope', choices=FINETUNE_SCOPE_CHOICES, default='auto',
-                        help='Train all parameters or only music-reading parameters of an initialized checkpoint')
+                        help='Train all parameters, only music-reading parameters, or only the experimental intent module')
+    result.add_argument('--hand-plan-policy',choices=hand_plan.CHOICES,default='auto',
+                        help='手顺预判：每组落笔前预测动作与衔接。自动沿用检查点，新模型关闭。')
+    result.add_argument('--hand-label-limit',type=int,help='手顺弱标注训练谱面上限，默认 128，0 为全量；续训继承')
+    result.add_argument('--hand-label-workers',type=int,help='手顺缓存并行谱面数，默认最多 4')
     result.add_argument('--spatial-policy', choices=spatial_policy.CHOICES, default='auto',
                         help='Auto inherits the checkpoint; opt in on a separate fine-tune or fresh run.')
+    result.add_argument('--intent-policy', choices=intent_policy.CHOICES, default='auto',
+                        help='编排构思实验。自动沿用原模型，新模型默认关闭。')
     result.add_argument('--sequence-policy',choices=('window_v1','continuous_events_v1'),default=None)
     result.add_argument('--refresh-events',type=int,default=16)
     result.add_argument('--training-window-events', type=int,
@@ -135,8 +143,9 @@ def configure_trainable_parameters(model, scope):
                            and (path[2] in ('local_attention', 'song_attention') or
                                 path[2] == 'norms' and path[3] in ('1', '2')))
         music_projection = path[0] in ('paired_music', 'entry_preview', 'future_configuration_head', 'local_writing',
-                                       'spatial_history')
-        trainable = scope == 'all' or decoder_reading or music_projection
+                                       'spatial_history', 'intent','hand_plan','hand_memory')
+        trainable = (path[0] == 'intent' if scope == 'intent_only'
+                     else scope == 'all' or decoder_reading or music_projection)
         parameter.requires_grad_(trainable)
         if trainable:
             trainable_names.append(name)
@@ -330,6 +339,23 @@ def _cpu_budget(batch,time_tokens=None):
     relation_mass=float((weights.sum(1)*relation_fractions).sum()) if relation_fractions is not None else 0.
     return int(active.sum()),mass,float((weights*timing).sum()),float((weights*(active&~timing)).sum()),relation_mass
 
+
+def _select_loss_positions(batch):
+    # Paired gestures also supervise vocabulary scores at unlabelled positions.
+    if 'gesture_positions' in batch:
+        return
+    labels = batch['labels']
+    positions = labels.flatten().ne(-100).nonzero().flatten()
+    if len(positions) == labels.numel():
+        return
+    batch['loss_positions'] = positions
+    queries = batch.get('phase_queries_cpu', ())
+    if queries:
+        compact = torch.full((labels.numel(),), -1, dtype=torch.long)
+        compact[positions] = torch.arange(len(positions))
+        offsets = compact[[r * labels.size(1) + p for r, p, _ in queries]].tolist()
+        batch['loss_phase_queries'] = [(0, i, tile) for i, (_, _, tile) in zip(offsets, queries) if i >= 0]
+
 def _phase_budget(batch,phase_tokens):
     active=batch['labels'].ne(-100)
     weights=batch.get('token_weights',active.float()).float()*active
@@ -338,6 +364,16 @@ def _phase_budget(batch,phase_tokens):
 
 
 def _validate(model,loader,device,precision,maximum):
+    model.validation_intent_metrics = {}
+    has_hand = getattr(model.config,'hand_plan_policy','off')!='off'
+    if has_hand:
+        val_hand=torch.zeros(14,device=device)
+    has_memory=hasattr(model,'hand_memory')
+    if has_memory:
+        val_memory=torch.zeros(2,device=device)
+        evidence=torch.zeros(3,len(hand_plan.hand_memory.FIELDS),device=device)
+        per_recording={}
+    has_intent = getattr(model.config, 'intent_policy', 'off') != 'off'
     model.validation_phase_loss=None
     model.validation_time_loss=None
     model.validation_nonphase_time_loss=None
@@ -356,6 +392,8 @@ def _validate(model,loader,device,precision,maximum):
     finite=torch.ones((),device=device,dtype=torch.bool)
     curve_numerator=torch.zeros((),device=device)
     future_configuration_numerator=torch.zeros((),device=device)
+    if has_intent:
+        intent_totals = torch.zeros(len(intent_policy.METRICS), device=device)
     geometry_numerator=0.
     geometry_rows=0
     spatial=None
@@ -376,6 +414,8 @@ def _validate(model,loader,device,precision,maximum):
             if not math.isfinite(mass) or mass<0:raise ValueError("Invalid validation token weight budget")
             queries=spatial.queries(batch,index) if spatial else None
             batch=_device_batch(batch,device)
+            if has_intent:
+                batch['intent_mode'] = 'soft'
             with _autocast(device,precision):
                 if queries is None:
                     output=model(batch)
@@ -388,6 +428,22 @@ def _validate(model,loader,device,precision,maximum):
             finite=finite&torch.isfinite(loss)
             numerator+=metrics['token_loss']*max(1.,mass);mass_sum+=mass
             curve_numerator+=metrics['curve_loss']*max(1.,mass)
+            if has_hand and 'hand_prediction' in output:
+                val_hand[:2]+=torch.stack((metrics['hand_plan_sum'],metrics['hand_plan_mass']))
+                val_hand[2:]+=hand_plan.calibration_sums(output['hand_prediction'][0],batch)
+            if has_memory and 'hand_memory_evidence' in metrics:
+                val_memory+=torch.stack((metrics['hand_memory_sum'],metrics['hand_memory_mass']))
+                counts=metrics['hand_memory_evidence']
+                evidence+=counts.sum((0,3))
+                train_hashes=getattr(model,'hand_training_recordings',None)
+                for recording,values in zip(batch['hand_recordings'],counts):
+                    if recording and train_hashes is not None and recording not in train_hashes:
+                        if recording in per_recording:
+                            per_recording[recording]+=values
+                        else:
+                            per_recording[recording]=values.clone()
+            if has_intent:
+                intent_totals += torch.stack([metrics[k].detach() for k in intent_policy.METRICS]) * mass
             if getattr(model.config,'future_configuration_policy','off') != 'off':
                 future_configuration_numerator+=metrics['future_configuration_loss']*max(1.,mass)
             if 'slide_geometry_loss' in metrics:
@@ -407,6 +463,21 @@ def _validate(model,loader,device,precision,maximum):
     if not bool(finite):raise RuntimeError("Nonfinite validation loss")
     if mass_sum<=0:raise ValueError("Validation has no positive quality-weighted target tokens")
     result=float(numerator)/max(1.,mass_sum)
+    if has_intent:
+        model.validation_intent_metrics = dict(zip(
+            ('validation_' + k for k in intent_policy.METRICS), (intent_totals / mass_sum).tolist()))
+    if has_hand:
+        loss_sum,mass,*calibration=val_hand.cpu().tolist()
+        model.validation_intent_metrics.update(validation_hand_plan_loss=loss_sum/mass if mass else None,
+            validation_hand_plan_calibration=hand_plan.calibration_report(calibration))
+    if has_memory:
+        numerator_memory,mass_memory=val_memory.tolist()
+        model.hand_qualified=hand_plan.hand_memory.qualified_fields({k:v.cpu().numpy() for k,v in per_recording.items()})
+        model.validation_intent_metrics.update(validation_hand_memory_loss=numerator_memory/mass_memory if mass_memory else None,
+            validation_hand_memory_qualified=model.hand_qualified,validation_hand_memory_recordings=len(per_recording),
+            validation_hand_memory_evidence={field:dict(evaluated=int(n),strong=int(calls),
+                weak_disagreements=int(errors),coverage=calls/n if n else None)
+                for field,(n,calls,errors) in zip(hand_plan.hand_memory.FIELDS,evidence.T.tolist())})
     model.validation_phase_loss=float(phase_numerator)/phase_mass_sum if phase_mass_sum else None
     model.validation_time_loss=float(time_numerator)/time_mass_sum if time_mass_sum else None
     nonphase_mass=time_mass_sum-phase_mass_sum
@@ -466,6 +537,30 @@ def _extend_vocabulary_state(model, state, parent_size):
 
 
 def train(args):
+    from maichart.composer.training_lock import training_output_lock
+    with training_output_lock(args.checkpoint_dir):
+        return _train(args)
+
+
+def _same_training_run(saved, parent):
+    if saved.get('family') != FAMILY or saved.get('schema') != SCHEMA:
+        return False
+    if saved.get('training_run_id') and parent.get('training_run_id'):
+        return saved['training_run_id'] == parent['training_run_id']
+    old, current = saved.get('training_contract'), parent.get('training_contract')
+    if old is None or current is None:
+        return False
+    if old.get('hand_labels') or current.get('hand_labels'):
+        from .hand_label_cache import normalize_contract
+        current = normalize_contract(current, old.get('hand_labels'))
+        old = normalize_contract(old, current.get('hand_labels'))
+    data, parent_data = saved.get('data_identity'), parent.get('data_identity')
+    return (compatible_contract(old, current) and
+            (data == parent_data or _same_data_identity(data, parent_data) or _same_data_identity(parent_data, data)))
+
+
+def _train(args):
+    from .training_output import WEIGHTS, check_destination, check_resume_work
     from .model import ComposerV2Config,ComposerV2
     from .audio import AudioFeatureStore
 
@@ -498,25 +593,44 @@ def train(args):
     directory=Path(args.checkpoint_dir).resolve()
     parent_path=Path(args.resume or args.init_checkpoint).resolve() if args.resume or args.init_checkpoint else None
     source_directory=parent_path.parent if parent_path else None
-    artifacts=[directory/name for name in ("composer_v2_last.pt","composer_v2_best.pt","composer_v2_inference.pt")]
+    artifacts=[directory/name for name in WEIGHTS]
+    check_destination(directory, 'resume' if args.resume else 'finetune' if args.init_checkpoint else 'fresh', parent_path)
     requested_training_window = getattr(args, 'training_window_events', None)
     if (args.init_checkpoint and requested_training_window not in (None, args.refresh_events)
             and (directory == source_directory or any(path.exists() for path in artifacts))):
         raise ValueError('Changing training-window-events requires a new checkpoint directory; retain the parent')
+    parent=read(parent_path) if parent_path else None
+    inherit_best = False
+    inherited_best = None
+    if parent:
+        checked=inspect_payload(parent)
+        if not checked["valid"] or (args.resume and not checked["can_resume"]):raise ValueError("Parent checkpoint cannot initialize this training mode: "+str(checked.get("error")))
+        if args.resume:
+            check_resume_work(checked,args.epochs,args.max_steps)
+            source_best = source_directory / WEIGHTS[1]
+            if source_best.is_file():
+                candidate = read(source_best)
+                inherit_best = (_same_training_run(candidate, parent) and
+                    candidate.get('training_state', {}).get('best_loss') == parent['training_state'].get('best_loss'))
+                if source_directory == directory and not inherit_best:
+                    raise ValueError('输出目录内的历史最佳权重与所选检查点不一致，请选择新目录续训。')
+                if inherit_best and source_directory != directory:
+                    inherited_best = candidate
+                del candidate
+            if (source_directory == directory and parent_path != artifacts[0] and artifacts[0].is_file()
+                    and not _same_training_run(read(artifacts[0]), parent)):
+                raise ValueError('输出目录内的最新权重属于另一轮训练，请选择新目录续训。')
     if parent_path in artifacts:
         archive=directory/"resume_sources"/(time.strftime("%Y%m%d_%H%M%S")+"_"+uuid.uuid4().hex[:10]+"_"+parent_path.name)
         archive.parent.mkdir(parents=True,exist_ok=True)
         shutil.copy2(parent_path,archive)
         parent_path=archive
+        # Map the immutable copy, releasing Windows' mapping of the live last file.
+        parent=read(parent_path)
         emit("checkpoint",stage="parent_preserved",path=str(archive))
-    if not parent_path and any(path.exists() for path in artifacts):raise ValueError("Fresh output directory already contains Composer v2 weights; choose a new directory")
-    parent=read(parent_path) if parent_path else None
     if packing == 'auto':
         packing = ((parent or {}).get('args') or {}).get('attention_projection_packing', 'off')
     args.attention_projection_packing = 'off' if packing == 'auto' else packing
-    if parent:
-        checked=inspect_payload(parent)
-        if not checked["valid"] or (args.resume and not checked["can_resume"]):raise ValueError("Parent checkpoint cannot initialize this training mode: "+str(checked.get("error")))
     parent_policy = policy_from_config(parent.get('model_config') or parent.get('config')) if parent else None
     parent_sequence=(parent.get('model_config') or parent.get('config')).get('sequence_policy','window_v1') if parent else None
     args.sequence_policy=getattr(args,'sequence_policy',None) or (parent_sequence if parent else 'continuous_events_v1')
@@ -554,17 +668,34 @@ def train(args):
         getattr(args, 'musical_relation_policy', 'auto'), getattr(args, 'musical_relation_fraction', None),
         feature='musical_relation', choices=MUSICAL_RELATION_CHOICES, default=MUSICAL_RELATION_FRACTION,
         sequence_policy=args.sequence_policy, saved_config=parent_contract, resume=bool(args.resume))
-    args.future_configuration_policy, args.future_configuration_weight = resolve_auxiliary_policy(
-        getattr(args, 'future_configuration_policy', 'auto'), getattr(args, 'future_configuration_weight', None),
-        feature='future_configuration', choices=FUTURE_CONFIGURATION_CHOICES, default=FUTURE_CONFIGURATION_WEIGHT,
-        sequence_policy=args.sequence_policy, saved_config=parent_model, resume=bool(args.resume))
-    args.finetune_scope = resolve_finetune_scope(getattr(args, 'finetune_scope', 'auto'), parent_contract,
-                                                resume=bool(args.resume), initialized=bool(args.init_checkpoint))
+    args.hand_plan_policy=hand_plan.resolve(getattr(args,'hand_plan_policy','auto'),saved=parent_model,resume=bool(args.resume))
+    previous_hand=parent_model.get('hand_plan_policy','off')
+    hand_migration=bool(parent and previous_hand!=args.hand_plan_policy)
+    args.intent_policy = intent_policy.resolve(getattr(args, 'intent_policy', 'auto'), saved=parent_model,
+                                              resume=bool(args.resume), sequence=args.sequence_policy)
+    previous_intent = parent_model.get('intent_policy', 'off')
+    args.finetune_scope = resolve_finetune_scope(
+        getattr(args, 'finetune_scope', 'auto'), parent_contract, resume=bool(args.resume),
+        initialized=bool(args.init_checkpoint), intent_policy=args.intent_policy, previous_intent=previous_intent)
+    if hand_migration and args.finetune_scope=='intent_only':
+        raise ValueError('启用手顺预判请选择全参数或音乐读取连接微调')
+    backbone = intent_policy.fixed_backbone_options(vars(args), saved=parent_model,
+                                                   scope=args.finetune_scope, resume=bool(args.resume))
+    if backbone:
+        vars(args).update(backbone)
+    else:
+        args.future_configuration_policy, args.future_configuration_weight = resolve_auxiliary_policy(
+            getattr(args, 'future_configuration_policy', 'auto'), getattr(args, 'future_configuration_weight', None),
+            feature='future_configuration', choices=FUTURE_CONFIGURATION_CHOICES, default=FUTURE_CONFIGURATION_WEIGHT,
+            sequence_policy=args.sequence_policy, saved_config=parent_model, resume=bool(args.resume))
     args.spatial_policy = spatial_policy.resolve(
         getattr(args, 'spatial_policy', 'auto'), saved=parent_model, resume=bool(args.resume),
         sequence=args.sequence_policy, writing=args.future_configuration_policy)
     previous_spatial = parent_model.get('spatial_policy', 'off')
     spatial_migration = bool(parent and previous_spatial != args.spatial_policy)
+    intent_migration = bool(parent and args.intent_policy != previous_intent)
+    if intent_migration and (directory == source_directory or any(path.exists() for path in artifacts)):
+        raise ValueError('更改编排构思设置请在新目录微调，以保留原检查点')
     if args.finetune_scope == 'music_reading' and args.sequence_policy != 'continuous_events_v1':
         raise ValueError('Music-reading fine-tuning requires continuous event training')
     future_migration = bool(parent and args.future_configuration_policy !=
@@ -573,7 +704,7 @@ def train(args):
         args.musical_relation_policy != parent_contract.get('musical_relation_policy', 'off') or
         args.musical_relation_fraction != parent_contract.get('musical_relation_fraction', MUSICAL_RELATION_FRACTION) or
         args.future_configuration_weight != parent_model.get('future_configuration_weight', FUTURE_CONFIGURATION_WEIGHT) or
-        spatial_migration or future_migration or args.finetune_scope != 'all' or
+        hand_migration or spatial_migration or future_migration or args.finetune_scope != 'all' or
         args.finetune_scope != parent_contract.get('finetune_scope', 'all')))
     if learning_contract_changed and (directory == source_directory or any(path.exists() for path in artifacts)):
         raise ValueError('Changing musical relation, ordered future, or fine-tuning scope requires a new checkpoint directory')
@@ -695,7 +826,7 @@ def train(args):
     audio_block_migration = bool(parent and args.local_audio_block_beats != inherited_audio_block)
     if audio_block_migration and (args.resume or directory == source_directory or any(p.exists() for p in artifacts)):
         raise ValueError('Changing local audio sharing requires init-checkpoint in a new directory')
-    config=ComposerV2Config.from_dict({key:getattr(args,key) for key in ("d_model","layers","nhead","dim_feedforward","dropout","window_beats","history_beats","future_beats","ticks_per_beat","max_tokens","audio_backend","mert_model","condition_policy","sequence_policy","refresh_events","onset_readout_policy","structure_policy","intensity_policy","audio_layers","song_layers","music_context_policy","local_audio_block_beats","attention_normalization","future_configuration_policy","future_configuration_weight","spatial_policy")})
+    config=ComposerV2Config.from_dict({key:getattr(args,key) for key in ("d_model","layers","nhead","dim_feedforward","dropout","window_beats","history_beats","future_beats","ticks_per_beat","max_tokens","audio_backend","mert_model","condition_policy","sequence_policy","refresh_events","onset_readout_policy","structure_policy","intensity_policy","audio_layers","song_layers","music_context_policy","local_audio_block_beats","attention_normalization","future_configuration_policy","future_configuration_weight","spatial_policy","intent_policy","hand_plan_policy")})
     parent_config = ComposerV2Config.from_dict(parent.get('model_config') or parent.get('config')).to_dict() if parent else None
     comparable_config = dict(config.to_dict())
     if migration: comparable_config['condition_policy'] = parent_policy
@@ -707,6 +838,8 @@ def train(args):
     if audio_block_migration:
         comparable_config['local_audio_block_beats'] = inherited_audio_block
     if args.init_checkpoint:
+        comparable_config['intent_policy'] = previous_intent
+        comparable_config['hand_plan_policy'] = previous_hand
         comparable_config['spatial_policy'] = previous_spatial
         comparable_config['future_configuration_policy'] = parent_config['future_configuration_policy']
         comparable_config['future_configuration_weight'] = parent_config['future_configuration_weight']
@@ -740,8 +873,12 @@ def train(args):
                        future_configuration_policy=args.future_configuration_policy,
                        reviewed_reference_policy=reviewed_ref,zero_unmarked_policy=zero_unmarked_policy,
                        reference_quality_policy=reference_quality_policy)
+        if args.hand_plan_policy != 'off':
+            options['hand_plan_policy'] = args.hand_plan_policy
         if args.spatial_policy != 'off':
             options['spatial_policy'] = args.spatial_policy
+        if args.intent_policy != 'off':
+            options['intent_policy'] = args.intent_policy
     train_options=dict(options)
     if args.sequence_policy=='continuous_events_v1':
         train_options.update(reference_augmentation=True, training_window_events=args.training_window_events,
@@ -764,9 +901,16 @@ def train(args):
                              '要使用扩充后的训练素材，请选「微调」并使用新检查点目录。') from error
         if auto_quality_policy == 'auto_v1' and dataset.auto_annotations_sha256 is None:
             raise ValueError('准备训练数据时未找到匹配的自动质检标注')
+        has_mechanics=any(getattr(s,'learning_role','full')=='mechanics' for s in dataset.songs)
+        if has_mechanics and (prefix_bank is not None or args.finetune_scope=='intent_only'):
+            raise ValueError('动作素材请与常规谱面混合，使用常规前文及全参数或音乐读取连接训练')
+        if has_mechanics and not any(getattr(s,'learning_role','full')=='full' for s in dataset.songs):
+            raise ValueError('请至少选择一个通过筛选的完整学习谱面')
         if prefix_bank is not None:
             generated_prefix.install(dataset, prefix_bank, args.generated_prefix_mode)
         vocabulary_changed = codec is not None and dataset.codec is not codec
+        if vocabulary_changed and dataset.codec.vocab_size != codec.vocab_size and args.finetune_scope == 'intent_only':
+            raise ValueError('当前素材新增了检查点未学习的词项。请选择全参数微调以学习新词项，或使用原词表覆盖的素材。')
         if vocabulary_changed and (directory == source_directory or any(path.exists() for path in artifacts)):
             raise ValueError('Vocabulary expansion requires a new checkpoint directory; retain the parent')
         parent_vocab_size = codec.vocab_size if codec is not None else None
@@ -775,7 +919,36 @@ def train(args):
         if args.sequence_policy=='continuous_events_v1':
             validation_options.update(timing_recovery_policy='off', musical_context_policy='off',
                                       auxiliary_validation=args.future_configuration_policy != 'off')
+        if args.hand_plan_policy!='off':
+            validation_options['full_sources_only']=True
         validation=dataset_class(args.validation_manifest,**validation_options) if args.validation_manifest else None
+    hand_cache_contract = {}
+    if args.hand_plan_policy in hand_plan.hand_memory.POLICIES:
+        from . import hand_label_cache
+        if args.resume:
+            parent_contract = hand_label_cache.normalize_contract(parent_contract)
+            parent['training_contract'] = parent_contract
+        saved_labels=parent_contract.get('hand_labels',{})
+        limit=getattr(args,'hand_label_limit',None)
+        if limit is None:
+            limit=saved_labels.get('train',{}).get('limit',hand_label_cache.DEFAULT_LIMIT)
+        workers=getattr(args,'hand_label_workers',None)
+        if workers is None:
+            workers=min(4,os.cpu_count() or 1)
+        if args.resume and (saved_labels.get('train',{}).get('limit')!=limit or
+                            saved_labels.get('train',{}).get('revision')!=hand_label_cache.revision()):
+            raise ValueError('手顺缓存版本或取样上限已变化。请使用新目录微调')
+        for split,ds,cap in (('train',dataset,limit),('validation',validation,min(limit,32))):
+            if ds is not None:
+                emit('runtime',stage='hand_label_cache_start',split=split,limit=cap,workers=workers)
+                def progress(**stats):
+                    emit('runtime',stage='hand_label_cache_build',split=split,**stats)
+                identity_labels,stats=hand_label_cache.prepare(ds,limit=cap,workers=workers,progress=progress)
+                hand_cache_contract[split]=identity_labels
+                emit('runtime',stage='hand_label_cache_ready',split=split,**stats)
+        if args.resume:
+            parent_contract = hand_label_cache.normalize_contract(parent_contract, hand_cache_contract)
+            parent['training_contract'] = parent_contract
     if scorer is not None:
         emit('difficulty_fit', scorer=scorer.identity,cache_hits=scorer.hits,computed=scorer.computed,
              train_charts=len(dataset.songs), outside_range=sum(
@@ -788,7 +961,7 @@ def train(args):
         batch_order = parent['training_contract']['sampler']
     else:
         batch_order = AUDIO_LOCAL_BATCH_ORDER if args.sequence_policy == 'continuous_events_v1' else GLOBAL_BATCH_ORDER
-    from .batching import FULL_INPUT, resolve_layout, compatible_contract, resume_cursor
+    from .batching import FULL_INPUT, resolve_layout, resume_cursor
     batch_layout,source_batch_size,validation_batch_size=resolve_layout(
         getattr(args,'batch_layout','auto'),args.batch_size,args.grad_accumulation,parent if args.resume else None)
     args.batch_layout=batch_layout
@@ -845,6 +1018,12 @@ def train(args):
         contract['finetune_scope'] = args.finetune_scope
     if args.spatial_policy != 'off':
         contract['spatial_policy'] = args.spatial_policy
+    if args.hand_plan_policy != 'off':
+        contract['hand_plan_policy'] = args.hand_plan_policy
+    if hand_cache_contract:
+        contract['hand_labels']=hand_cache_contract
+    if args.intent_policy != 'off':
+        contract['intent_policy'] = args.intent_policy
     if reviewed_ref!='off':contract['reviewed_reference_policy']=reviewed_ref
     if args.sequence_policy=='continuous_events_v1' and (not args.resume or 'zero_unmarked_policy' in parent_contract):
         contract['zero_unmarked_policy']=zero_unmarked_policy
@@ -867,6 +1046,9 @@ def train(args):
                         or not compatible_contract(parent["training_contract"],contract)):
         raise ValueError("Exact resume data/optimizer/schedule contract changed; retain the parent and use compatible finetune in a new directory")
     model=ComposerV2(config,codec).to(device)
+    if hasattr(model,'hand_memory'):
+        hashes=[getattr(s.audio,'identity',{}).get('audio_sha256') for s in dataset.songs]
+        model.hand_training_recordings=set(hashes) if all(hashes) else None
     from .training_memory import configure as configure_memory, configure_projection_packing, configure_decoder_flash_attention, cuda_stats
     memory_policy=configure_memory(model,getattr(args,'activation_checkpointing','auto'),device)
     projection_policy=configure_projection_packing(model,args.attention_projection_packing,device)
@@ -875,7 +1057,7 @@ def train(args):
         parent_state = parent['model_state_dict']
         if vocabulary_changed:
             parent_state = _extend_vocabulary_state(model, parent_state, parent_vocab_size)
-        if migration or onset_migration or structure_migration or curve_migration or music_migration or depth_migration or future_migration or spatial_migration:
+        if migration or onset_migration or structure_migration or curve_migration or music_migration or depth_migration or future_migration or spatial_migration or intent_migration or hand_migration:
             expected_missing = {'condition_missing.weight'} if migration else set()
             if music_migration:
                 expected_missing.update(k for k in model.state_dict() if k not in parent_state and
@@ -911,6 +1093,20 @@ def train(args):
                 parent_state, spatial_missing = spatial_policy.migrate_parameters(
                     model, parent_state, previous_spatial, config.spatial_policy)
                 expected_missing.update(spatial_missing)
+            if hand_migration:
+                for prefix,old,new in (
+                    ('hand_plan.',previous_hand!='off',args.hand_plan_policy!='off'),
+                    ('hand_memory.',previous_hand in hand_plan.hand_memory.POLICIES,
+                     args.hand_plan_policy in hand_plan.hand_memory.POLICIES)):
+                    if new and not old:
+                        expected_missing.update(k for k in model.state_dict() if k.startswith(prefix))
+                    elif old and not new:
+                        parent_state={k:v for k,v in parent_state.items() if not k.startswith(prefix)}
+            if intent_migration:
+                if args.intent_policy != 'off':
+                    expected_missing.update(k for k in model.state_dict() if k.startswith('intent.'))
+                else:
+                    parent_state = {k: v for k, v in parent_state.items() if not k.startswith('intent.')}
             loaded = model.load_state_dict(parent_state, strict=False)
             if set(loaded.missing_keys) != expected_missing or loaded.unexpected_keys:
                 raise ValueError('Unexpected state keys during explicit migration: ' + str(loaded))
@@ -919,6 +1115,7 @@ def train(args):
                 onset_readout_policy=args.onset_readout_policy,structure_policy=args.structure_policy,intensity_policy=args.intensity_policy,
                 music_context_policy=args.music_context_policy,audio_layers=config.audio_layers,song_layers=config.song_layers,
                 future_configuration_policy=args.future_configuration_policy,
+                **({'previous_intent_policy': previous_intent, 'intent_policy': args.intent_policy} if intent_migration else {}),
                 **({'previous_spatial_policy': previous_spatial, 'spatial_policy': config.spatial_policy}
                    if spatial_migration else {}),
                 zero_initialization=not future_migration or args.future_configuration_policy in ('off',*AUDIO_WRITING_POLICIES))
@@ -956,18 +1153,10 @@ def train(args):
     (directory/'dataset_audit.json').write_text(json.dumps(
         dict(train=dataset.audit,validation=validation.audit if validation is not None else None),
         ensure_ascii=False,indent=2,default=str),encoding='utf-8')
-    if args.resume and not artifacts[1].exists():
-        original_best=source_directory/"composer_v2_best.pt"
-        matching=False
-        if original_best.is_file():
-            best_payload=read(original_best)
-            matching=(_same_data_identity(best_payload.get("data_identity"),identity) and best_payload.get("training_contract")==contract
-                and best_payload.get("family")==FAMILY and best_payload.get("schema")==SCHEMA)
-            del best_payload
-        if matching:shutil.copy2(original_best,artifacts[1])
-        else:
-            state["best_loss"]=None
-            emit("runtime",stage="best_selection_reset",reason="Previous best weights unavailable; best selection restarts while optimizer and cursor resume exactly")
+    if args.resume and not inherit_best:
+        state["best_loss"]=None
+        emit("runtime",stage="best_selection_reset",reason="Previous best weights unavailable; best selection restarts while optimizer and cursor resume exactly")
+    run_id = (parent.get('training_run_id') if args.resume else None) or uuid.uuid4().hex
     best_basis=("validation_automatic_conditions_quality_weighted_token_ce" if args.condition_policy==RADAR_STYLE
         else "validation_quality_weighted_token_ce") if validation_loader is not None else (
             "training_quality_weighted_token_ce_validation_unavailable" if validation is not None
@@ -985,9 +1174,15 @@ def train(args):
         state["epoch_weight_sum"]=epoch_mass
         if epoch_mass:state["last_loss"]=state["epoch_loss_sum"]/max(1.,epoch_mass)
     def checkpoint(improved=False):
+        nonlocal inherited_best
         save_started = time.perf_counter()
         flush_epoch()
-        payload=dict(schema=SCHEMA,family=FAMILY,model_config=config.to_dict(),config=config.to_dict(),
+        saved_config = config.to_dict()
+        if args.hand_plan_policy=='off':
+            saved_config.pop('hand_plan_policy',None)
+        if args.intent_policy == 'off':
+            saved_config.pop('intent_policy', None)
+        payload=dict(schema=SCHEMA,family=FAMILY,training_run_id=run_id,model_config=saved_config,config=saved_config,
             codec=codec.to_dict(),model_state_dict=model.state_dict(),optimizer_state_dict=optimizer.state_dict(),
             scaler_state_dict=scaler.state_dict(),rng_state=rng_state(),training_state=dict(state),
             data_identity=identity,training_contract=contract,args=vars(args),best_basis=best_basis,
@@ -996,8 +1191,12 @@ def train(args):
             condition_contract=condition_contract(args.condition_policy),
             selection_loss=state["best_loss"] if state["best_loss"] is not None else state["last_loss"],
             best_provisional=state["best_loss"] is None)
+        if hasattr(model,'hand_memory') and hand_validation_step==state['optimizer_steps']:
+            payload['hand_memory_qualified']=list(getattr(model,'hand_qualified',()))
         save(artifacts[0],payload)
-        if improved or not artifacts[1].exists():save(artifacts[1],payload)
+        if improved or not artifacts[1].exists():
+            save(artifacts[1], inherited_best if inherited_best is not None and not improved else payload)
+        inherited_best = None
         inference={key:value for key,value in payload.items() if key not in ("optimizer_state_dict","scaler_state_dict","rng_state")}
         inference["inference_only"]=True
         save(artifacts[2],inference)
@@ -1021,6 +1220,7 @@ def train(args):
          musical_relation_fraction=args.musical_relation_fraction,
          future_configuration=dataset.audit.get('future_configuration'),
          future_configuration_policy=args.future_configuration_policy,
+         **({'intent_policy': args.intent_policy} if args.intent_policy != 'off' else {}),
          spatial_policy=args.spatial_policy,
          spatial_validation_enabled=bool(validation_loader is not None and args.spatial_policy != 'off'),
          future_configuration_weight=args.future_configuration_weight,
@@ -1032,10 +1232,24 @@ def train(args):
         best_basis=best_basis,activation_checkpointing=memory_policy,attention_projection_packing=projection_policy,
         decoder_flash_attention=flash_policy,biased_attention_backward="fp32_math_recompute_v1",
         attention_normalization=config.attention_normalization)
+    hand_validation_step=None
+    if args.resume and hasattr(model,'hand_memory') and 'hand_memory_qualified' in parent:
+        model.hand_qualified=list(parent['hand_memory_qualified'])
+        hand_validation_step=state['optimizer_steps']
     model.train();optimizer.zero_grad(set_to_none=True)
     began=time.perf_counter();previous=began;data_sec=0.;compute_sec=0.;seen_samples=0;seen_tokens=0
     input_tokens=0;input_slots=0
     has_geometry = args.spatial_policy != 'off'
+    has_hand = args.hand_plan_policy != 'off'
+    if has_hand:
+        hand_running=torch.zeros(4,device=device)
+        hand_group=torch.zeros_like(hand_running)
+    group_mechanics_mass=0.
+    running_mechanics_mass=0.
+    has_intent = args.intent_policy != 'off'
+    if has_intent:
+        intent_running = torch.zeros(len(intent_policy.METRICS), device=device)
+        intent_group = torch.zeros_like(intent_running)
     running=torch.zeros(8+int(has_geometry),device=device);running_time_mass=0.;running_component_mass=0.;running_phase_mass=0.
     replay_keys=0
     gesture_pairs_seen=0
@@ -1044,6 +1258,7 @@ def train(args):
     time_tokens=model.time_tokens.detach().cpu();phase_tokens=model.phase_targets.detach().cpu()
     if device.type=="cuda":torch.cuda.reset_peak_memory_stats(device)
     elif device.type=='xpu':torch.xpu.reset_peak_memory_stats(device)
+    initial_steps = state['optimizer_steps']
     for epoch in range(int(state["epoch"]),args.epochs):
         sampler.set_epoch(epoch)
         cursor=int(state["batch_cursor"]) if epoch==state["epoch"] else 0
@@ -1063,7 +1278,9 @@ def train(args):
             cpu_valid=math.isfinite(mass) and mass>=0
             # Keep the unnormalized numerator numerically modest for FP16;
             # divide by the complete update's quality-weighted token budget below.
-            budget=max(1.,mass) if cpu_valid else 1.
+            mechanics_mass=batch.get('mechanics_mass',0.)
+            budget=max(1.,mass+mechanics_mass) if cpu_valid else 1.
+            _select_loss_positions(batch)
             batch=_device_batch(batch,device)
             if 'gesture_weights' in batch:
                 gesture_pairs_seen+=batch['gesture_weights'].numel()
@@ -1074,11 +1291,18 @@ def train(args):
                 replay_keys+=len(batch['layout_replay']['coordinates'])
                 running[7]+=metrics['layout_replay_changed']
             group_finite=group_finite&torch.isfinite(loss.detach())&cpu_valid
-            group_metrics[:7]+=torch.stack((metrics['token_loss']*budget,
+            group_metrics[:7]+=torch.stack((metrics['token_loss']*mass,
                 metrics["time_loss"]*max(1.,time_mass),metrics["component_loss"]*max(1.,component_mass),metrics["phase_loss"]*max(1.,phase_mass),
-                metrics['curve_loss']*budget,loss.detach()*budget,metrics['future_configuration_loss']*budget))
+                metrics['curve_loss']*mass,loss.detach()*budget,metrics['future_configuration_loss']*mass))
             if has_geometry and 'slide_geometry_loss' in metrics:
                 group_metrics[7] += metrics['slide_geometry_loss'] * budget
+            if has_intent:
+                intent_group += torch.stack([metrics[k].detach() for k in intent_policy.METRICS]) * mass
+            if has_hand and 'hand_plan_mass' in metrics:
+                hand_group[:2]+=torch.stack((metrics['hand_plan_sum'],metrics['hand_plan_mass']))
+                if 'hand_memory_sum' in metrics:
+                    hand_group[2:]+=torch.stack((metrics['hand_memory_sum'],metrics['hand_memory_mass']))
+            group_mechanics_mass+=mechanics_mass
             group_mass+=mass if cpu_valid else 0.
             group_time_mass+=time_mass if cpu_valid else 0.
             group_component_mass+=component_mass if cpu_valid else 0.
@@ -1089,9 +1313,14 @@ def train(args):
             if boundary:
                 scaler.unscale_(optimizer)
                 for parameter in trainable_parameters:
-                    if parameter.grad is not None:parameter.grad.mul_(1024./max(1.,group_mass))
+                    if parameter.grad is not None:parameter.grad.mul_(1024./max(1.,group_mass+group_mechanics_mass))
+                if group_mechanics_mass>0 and group_mass==0:
+                    # AdamW must not advance momentum/decay on the writing model for an aux-only update.
+                    for name,parameter in model.named_parameters():
+                        if not name.startswith(('hand_plan.observe.','hand_plan.predict.','hand_memory.readout.')):
+                            parameter.grad=None
                 norm=torch.nn.utils.clip_grad_norm_(trainable_parameters,1.)
-                finite=bool(group_finite&torch.isfinite(norm)&(group_mass>0))
+                finite=bool(group_finite&torch.isfinite(norm)&(group_mass+group_mechanics_mass>0))
                 attempt=int(state["update_attempts"])
                 factor=learning_rate.factor(attempt,args.lr_schedule,args.warmup_steps,total_updates,
                                             args.min_lr_ratio,args.lr_decay_end_step)
@@ -1100,13 +1329,26 @@ def train(args):
                     scaler.step(optimizer);state["optimizer_steps"]+=1
                     epoch_loss_gpu+=group_metrics[0];epoch_mass+=group_mass
                     running[:7]+=group_metrics[:7];running_mass+=group_mass
+                    running_mechanics_mass+=group_mechanics_mass
+                    if has_hand:
+                        hand_running+=hand_group
                     if has_geometry:
                         running[8] += group_metrics[7]
+                    if has_intent:
+                        intent_running += intent_group
                     running_relation_mass+=group_relation_mass
                     running_time_mass+=group_time_mass;running_component_mass+=group_component_mass;running_phase_mass+=group_phase_mass
-                else:emit("progress",stage="nonfinite_update_skipped",epoch=epoch,batch=batch_index+1,optimizer_steps=state["optimizer_steps"])
+                else:
+                    reason = ('empty_supervision' if group_mass + group_mechanics_mass <= 0 else
+                              'nonfinite_loss_or_weight' if not bool(group_finite) else 'nonfinite_gradient')
+                    emit("progress",stage="nonfinite_update_skipped",epoch=epoch,batch=batch_index+1,
+                         optimizer_steps=state["optimizer_steps"],reason=reason)
                 scaler.update();optimizer.zero_grad(set_to_none=True)
                 group_metrics.zero_();group_finite.fill_(True)
+                group_mechanics_mass=0.
+                if has_hand:hand_group.zero_()
+                if has_intent:
+                    intent_group.zero_()
                 group_mass=0.;group_time_mass=0.;group_component_mass=0.;group_phase_mass=0.;group_relation_mass=0.
                 state.update(epoch=epoch,batch_cursor=batch_index+1,update_attempts=attempt+1)
             ended=time.perf_counter();compute_sec+=ended-now
@@ -1124,8 +1366,13 @@ def train(args):
                     epoch_processed_batches=batch_index+1-cursor,update_attempts=state['update_attempts'],
                     optimizer_steps=state["optimizer_steps"],loss=values[0]/max(1.,running_mass),
                     loss_scope="run_quality_weighted_token_mean",
-                    curve_loss=values[4]/max(1.,running_mass),objective_loss=values[5]/max(1.,running_mass),
+                    **(dict(hand_plan_loss=float(hand_running[0]/hand_running[1].clamp_min(1.)),
+                            hand_plan_weight=float(hand_running[1])) if has_hand else {}),
+                    **(dict(hand_memory_loss=float(hand_running[2]/hand_running[3]) if hand_running[3]>0 else None,
+                            hand_memory_weight=float(hand_running[3])) if hasattr(model,'hand_memory') else {}),
+                    curve_loss=values[4]/max(1.,running_mass),objective_loss=values[5]/max(1.,running_mass+running_mechanics_mass),
                     future_configuration_loss=values[6]/max(1.,running_mass),
+                    **(dict(zip(intent_policy.METRICS, (intent_running / max(1.,running_mass)).tolist())) if has_intent else {}),
                     **({'slide_geometry_loss':values[8]/max(1.,running_mass)} if has_geometry else {}),
                     layout_replay_keys=replay_keys,layout_replay_changed=int(values[7]),
                     gesture_pairs_seen=gesture_pairs_seen,
@@ -1135,7 +1382,7 @@ def train(args):
                     time_loss=values[1]/max(1.,running_time_mass),component_loss=values[2]/max(1.,running_component_mass),phase_loss=values[3]/max(1.,running_phase_mass),
                     data_sec=data_sec,compute_sec=compute_sec,compute_measurement="host_submission_wall_including_update_boundary_wait",
                     prefetch={"consumer_wait_sec":data_sec,"max_batches":1},elapsed_sec=elapsed,lr=optimizer.param_groups[0]["lr"],
-                    audio_banks=dataset.audio_store.mapping_stats(),grad_norm=float(norm.detach()),**cuda_stats(device),
+                    audio_banks=dataset.audio_store.mapping_stats(),grad_norm=float(norm.detach()) if finite else None,**cuda_stats(device),
                     gpu_peak_bytes=(torch.cuda.max_memory_allocated(device) if device.type=="cuda" else
                                     torch.xpu.max_memory_allocated(device) if device.type=='xpu' else 0),
                     **supervision_audit())
@@ -1148,6 +1395,7 @@ def train(args):
                     emit('progress',stage='validation',epoch=epoch+1,total=len(validation_loader),
                          optimizer_steps=state['optimizer_steps'],scope='checkpoint',started_unix=time.time())
                     score=_validate_checkpoint(model,validation_loader,device,precision,args.validation_max_batches,pending=pending)
+                    hand_validation_step=state['optimizer_steps']
                     improved=state['best_loss'] is None or score<state['best_loss']
                     if improved:
                         state['best_loss']=score
@@ -1159,6 +1407,7 @@ def train(args):
                          validation_phase_loss=model.validation_phase_loss,
                          validation_curve_loss=model.validation_curve_loss,
                          validation_future_configuration_loss=model.validation_future_configuration_loss,
+                         **getattr(model,'validation_intent_metrics',{}),
                          **({'validation_slide_geometry_loss': model.validation_slide_geometry_loss,
                              'spatial_effect': model.validation_spatial_effect} if has_geometry else {}),
                          validation_coverage=validation_coverage,improved=improved,
@@ -1167,6 +1416,15 @@ def train(args):
             if boundary and args.max_steps and state["update_attempts"]>=args.max_steps:
                 stop=True;break
             previous=time.perf_counter()
+        if state["optimizer_steps"] == initial_steps and state["batch_cursor"] > cursor:
+            if stop or epoch + 1 == args.epochs:
+                raise RuntimeError('本次训练的更新全部跳过，未写入新的训练权重。请查看跳过原因。')
+            # An FP16 scaler can recover in the next epoch. Do not publish an
+            # unchanged model or treat this empty epoch as validation evidence.
+            emit('progress',stage='epoch_without_updates',epoch=epoch+1,update_attempts=state['update_attempts'])
+            state.update(epoch=epoch+1,batch_cursor=0,epoch_loss_sum=0.,epoch_weight_sum=0.,validation_improved_in_epoch=False)
+            previous = time.perf_counter()
+            continue
         if state["batch_cursor"]>=len(loader):
             validation_started = time.perf_counter()
             epoch_train_sec=validation_started-epoch_started
@@ -1174,6 +1432,7 @@ def train(args):
                 emit('progress',stage='validation',epoch=epoch+1,total=len(validation_loader),
                      epoch_train_sec=epoch_train_sec,started_unix=time.time())
             validation_loss=_validate(model,validation_loader,device,precision,args.validation_max_batches)
+            hand_validation_step=state['optimizer_steps'] if validation_loss is not None else None
             validation_sec = time.perf_counter() - validation_started if validation_loader is not None else 0.
             flush_epoch()
             score=validation_loss if validation_loss is not None else state["last_loss"]
@@ -1192,6 +1451,7 @@ def train(args):
                 validation_curve_loss=getattr(model,'validation_curve_loss',None),
                 validation_curve_mae=getattr(model,'validation_curve_mae',None),
                 validation_future_configuration_loss=getattr(model,'validation_future_configuration_loss',None),
+                **getattr(model,'validation_intent_metrics',{}),
                 **({'validation_slide_geometry_loss': model.validation_slide_geometry_loss,
                     'spatial_effect': model.validation_spatial_effect} if has_geometry else {}),
                 validation_coverage=validation_coverage,

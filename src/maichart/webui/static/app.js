@@ -3,12 +3,14 @@ const COMPOSER_V2_FIELDS = ["audio_layers", "song_layers", "music_context", "act
 const V2_MUSICAL_CONTEXT_FIELDS = ["musical_context", "musical_context_probability"];
 const V2_JOINT_DEVELOPMENT_FIELDS = [
   "musical_relation_policy", "musical_relation_fraction", "future_configuration_policy",
-  "future_configuration_weight", "spatial_policy", "finetune_scope",
+  "future_configuration_weight", "spatial_policy", "finetune_scope", "hand_plan_policy", "hand_label_limit",
 ];
 const V2_PREFIX_FIELDS = ['generated_prefix_mode', 'generated_prefix_bank'];
 const V2_INHERITED_LEARNING_FIELDS = [...V2_MUSICAL_CONTEXT_FIELDS, ...V2_JOINT_DEVELOPMENT_FIELDS,
-  ...V2_PREFIX_FIELDS, 'timing_recovery', 'lr_decay_end_step'];
-COMPOSER_V2_FIELDS.push(...V2_MUSICAL_CONTEXT_FIELDS, ...V2_JOINT_DEVELOPMENT_FIELDS, 'lr_decay_end_step', ...V2_PREFIX_FIELDS);
+  ...V2_PREFIX_FIELDS, 'timing_recovery', 'lr_decay_end_step', 'intent_policy'];
+COMPOSER_V2_FIELDS.push(...V2_MUSICAL_CONTEXT_FIELDS, ...V2_JOINT_DEVELOPMENT_FIELDS, 'lr_decay_end_step', 'intent_policy', ...V2_PREFIX_FIELDS);
+COMPOSER_V2_FIELDS.push('hand_label_workers');
+const handPolicyNames = {contact_plan_v1:'动作预判（原版）',contact_memory_readout_v2:'预判＋手顺读出',contact_memory_v2:'预判＋手顺读出与反馈'};
 function v2FieldId(key,prefix="v2Train") { return prefix+key.split("_").map(v=>v[0].toUpperCase()+v.slice(1)).join(""); }
 function v2NumericValue(raw, label, {min=-Infinity, max=Infinity, integer=false,exclusiveMin=false}={}) {
   if(raw===null || raw===undefined || String(raw).trim()==="")throw new Error(`请填写${label}。`);
@@ -32,11 +34,15 @@ function composerV2TrainingPayload(options={}) {
     checkpoint_dir:valueOrDefault("#checkpointDir","checkpoints/chart_composer_v2").trim()};
   const strings=new Set(["activation_checkpointing","music_context","lr_schedule","precision","cache_dir","audio_backend","mert_model","validation_manifest","prepare_device","device","validation_source","timing_recovery","onset_readout","rhythm_structure","intensity_curve","reviewed_reference_policy","auto_quality_policy","difficulty_source","open_mdp_dir","chartgate_dir","batch_layout","local_audio_block_beats","attention_projection_packing","decoder_flash_attention"]);
   strings.add("musical_context");
-  for(const key of ["musical_relation_policy", "future_configuration_policy", "spatial_policy", "finetune_scope"])strings.add(key);
+  for(const key of ["musical_relation_policy", "future_configuration_policy", "spatial_policy", "finetune_scope", "intent_policy"])strings.add(key);
+  strings.add("hand_plan_policy");
   for(const key of V2_PREFIX_FIELDS)strings.add(key);
   for(const key of COMPOSER_V2_FIELDS) {
     if(key==='song_layers' && payload.mode!=='fresh')continue;
     const raw=valueOrDefault("#"+v2FieldId(key),"").trim();
+    if(raw && key==='intent_policy' && element('#v2TrainIntentPolicy')?.disabled)continue;
+    if(raw && key==='hand_plan_policy' && element('#v2TrainHandPlanPolicy')?.disabled)continue;
+    if(key.startsWith('hand_label_') && element('#v2HandLimitField')?.hidden)continue;
     if(raw!=="")payload[key]=strings.has(key)?raw:Number(raw);
   }
   // Disabled automatic-split controls must not override an explicit manual
@@ -45,6 +51,9 @@ function composerV2TrainingPayload(options={}) {
   if(payload.musical_context==='off')delete payload.musical_context_probability;
   if(payload.musical_relation_policy==='off')delete payload.musical_relation_fraction;
   if(payload.future_configuration_policy==='off')delete payload.future_configuration_weight;
+  if(payload.mode==='finetune' && payload.future_configuration_weight===0.05
+      && element('#v2TrainFutureConfigurationWeight')?.dataset.touched!=='1')
+    delete payload.future_configuration_weight;
   if(payload.mode!=='finetune')delete payload.finetune_scope;
   if(payload.lr_schedule==='constant')delete payload.lr_decay_end_step;
   if(payload.mode!=='finetune') {
@@ -76,10 +85,21 @@ function composerV2TrainingPayload(options={}) {
     const chosen=payload.manifests.filter(path=>!datasetWorkspaceState.autoQualityExcluded.has(path));
     if (chosen.length!==payload.manifests.length) payload.auto_quality_manifests=chosen;
   }
+  if (payload.mode!=='resume' && payload.manifests.length && typeof mechanicsTrainingSources==='function') {
+    const rolePaths = mechanicsTrainingSources(payload.manifests);
+    if (rolePaths.length) payload.mechanics_manifests = rolePaths;
+  }
   return payload;
 }
 
 function assertV2AutoQualitySources(options, capabilities) {
+  if (options.mechanics_manifests?.length && !handPlanEnabled())
+    throw new Error('所选来源含「仅练动作」。请启用「下一组动作预判」，或将该来源改为「完整学习」。');
+  if ((options.hand_plan_policy==='contact_plan_v1' || options.mechanics_manifests?.length)
+      && !capabilities?.composer_v2_hand_plan)
+    throw new Error('请重启 WebUI 后台以载入下一组动作预判。');
+  if (options.hand_plan_policy?.startsWith('contact_memory_') && !capabilities?.composer_v2_hand_memory)
+    throw new Error('请重启 WebUI 后台以载入手顺读出与反馈。');
   if (options.auto_quality_manifests===undefined) return;
   if (options.auto_quality_policy==='on' && !options.auto_quality_manifests.length) {
     throw new Error('已要求使用自动体检。请至少勾选一个来源，或将自动分段质检策略改为「自动」。');
@@ -137,6 +157,8 @@ function composerV2GenerationPayload(options={}) {
   if(guidance?.checked && !guidance.disabled)payload.radar_style_guidance=true;
   const eosSuppression=element('#v2GenerateEosSuppression');
   if(eosSuppression?.checked && !eosSuppression.disabled)payload.eos_suppression=true;
+  const recoverGaps=element('#v2GenerateRecoverMusicGaps');
+  if(recoverGaps?.checked && !recoverGaps.disabled)payload.recover_music_gaps=true;
   for (const [key,selector,label,bounds] of [
     ['action_temperature','#v2GenerateActionTemperature','配置温度',{min:0}],
     ['action_top_p','#v2GenerateActionTopP','配置 Top-p',{min:0,max:1,exclusiveMin:true}],
@@ -161,6 +183,8 @@ function composerV2GenerationPayload(options={}) {
     if (strength !== 1) payload[key] = strength;
   }
   const legacyWindow=element('#v2GeneratePhraseSearch')?.disabled;
+  const intent=element('#v2GenerateIntentMode');
+  if(intent && !intent.disabled && intent.value==='off')payload.intent_mode='off';
   const ranking=valueOrDefault('#v2GeneratePhraseRankPolicy','auto');
   if(legacyWindow || ranking!=='auto')payload.phrase_rank_policy=legacyWindow?'comfort_v1':ranking;
   if(payload.phrase_search==='auto')delete payload.phrase_search;
@@ -311,14 +335,16 @@ function composerV2CompletionMessage(task) {
   const batch=task.result?.composer_v2_batch;
   if(batch && Array.isArray(batch.charts)) {
     const conflicts=batch.charts.filter(x=>x.status==='completed').reduce((sum,x)=>sum+Number(x.accepted_with_conflicts_count||0),0);
-    return `Composer v2 批量生成结束：成功 ${batch.completed}/${batch.count} 张${batch.failed?`，失败 ${batch.failed} 张（详见批量报告）`:''}${conflicts?`，共放行 ${conflicts} 个冲突事件`:''}。顶部预览可逐张切换，输出位于各自的 seed 目录；仍需试听与游玩检查。`;
+    const gapRetries=batch.charts.reduce((sum,x)=>sum+Number(x.music_gap_retries||0),0);
+    return `Composer v2 批量生成结束：成功 ${batch.completed}/${batch.count} 张${batch.failed?`，失败 ${batch.failed} 张（详见批量报告）`:''}${conflicts?`，共放行 ${conflicts} 个冲突事件`:''}${gapRetries?`，长空白重采 ${gapRetries} 次`:''}。顶部预览可逐张切换，输出位于各自的 seed 目录；仍需试听与游玩检查。`;
   }
   const report=task.result?.composer_v2_report||{},timing=report.timing;
   const count=Number(report.accepted_with_conflicts_count||0);
   const references=report.rhythm_structure;
   const referenceNote=references && Number.isFinite(Number(references.context_refreshes))
     ?`，对齐参考 ${references.refreshes_with_reference}/${references.context_refreshes} 次${references.mean_reference_score!=null?`（平均可信度 ${Number(references.mean_reference_score).toFixed(2)}）`:''}`:'';
-  const base=(count>0?`Composer v2 生成完成（放行 ${count} 个冲突事件）`:"Composer v2 生成完成")+referenceNote;
+  const gapNote=report.music_gap_recovery?`，长空白重采 ${report.music_gap_recovery.count} 次`:'';
+  const base=(count>0?`Composer v2 生成完成（放行 ${count} 个冲突事件）`:"Composer v2 生成完成")+referenceNote+gapNote;
   if(timing?.automatic_tempo_map_applied) {
     const map=timing.effective_tempo_map||[];
     const source=timing.tempo_source==='audio_local_ratio'?'，局部检测':'';
@@ -334,8 +360,12 @@ function requireV2ExhaustionSupport(status,payload) {
     throw new Error('严格停止选项需要更新后的后台；请在当前训练结束后重启 WebUI。默认继续生成并报告可直接使用。');
 }
 function requireV2SplitSamplingSupport(status,payload) {
+  if(payload.intent_mode==='off' && !status.training_capabilities?.composer_v2_phrase_intent)
+    throw new Error('关闭编排构思的对照选项需要新版 WebUI 后台。');
   if(payload.eos_suppression && !status.training_capabilities?.composer_v2_eos_suppression)
     throw new Error('请重启更新后的 WebUI，再启用提前结束抑制。');
+  if(payload.recover_music_gaps && !status.training_capabilities?.composer_v2_music_gap_recovery)
+    throw new Error('请重启更新后的 WebUI，再启用曲中长空白修复。');
   if(payload.radar_style_guidance && !status.training_capabilities?.composer_v2_radar_style_guidance)
     throw new Error('请重启更新后的 WebUI，再启用手动 Radar / Style 增强。');
   const customFeasibility = payload.phrase_search==='hybrid'
@@ -492,6 +522,9 @@ function applyComposerV2Inspection(data, {preserveEditableBatch=false}={}) {
   saved.future_configuration_policy = data.model_config?.future_configuration_policy ?? 'off';
   saved.future_configuration_weight = data.model_config?.future_configuration_weight ?? 0.05;
   saved.spatial_policy = data.model_config?.spatial_policy ?? 'off';
+  saved.hand_plan_policy = data.model_config?.hand_plan_policy ?? 'off';
+  saved.hand_label_limit = data.training_contract?.hand_labels?.train?.limit ?? '';
+  saved.intent_policy = data.model_config?.intent_policy ?? 'off';
   saved.finetune_scope = data.training_contract?.finetune_scope ?? 'all';
   saved.timing_recovery = data.training_contract?.timing_recovery ?? 'off';
   saved.lr_decay_end_step = data.training_contract?.lr_decay_end_step ?? 0;
@@ -1110,6 +1143,8 @@ function composerV2TrainingView(task) {
         ? `已启用 · 乐句强化上限 ${show(n(runtime,'musical_relation_fraction')*100,1)}%`
         : runtime.musical_relation_policy==='off' ? '关闭' : '未记录'],
       ['盘面走势学习',({disk_geometry_v1:'Slide 轨迹与前文走势',slide_geometry_v1:'仅 Slide 轨迹'})[runtime.spatial_policy ?? config.spatial_policy] || '关闭'],
+      ['编排构思学习',(runtime.intent_policy ?? config.intent_policy ?? settings.intent_policy)==='phrase_intent_v1'?'已启用（实验）':'关闭'],
+      ['下一组动作预判',handPolicyNames[runtime.hand_plan_policy ?? config.hand_plan_policy ?? settings.hand_plan_policy] || '关闭'],
       ['局部写法学习',runtime.future_configuration_policy==='audio_writing_v4'
         ? `乐句衔接与留白 · 学习权重 ${show(n(runtime,'future_configuration_weight'))}`
         :runtime.future_configuration_policy==='audio_grid_v4'
@@ -1121,7 +1156,7 @@ function composerV2TrainingView(task) {
         : runtime.future_configuration_policy==='ordered_future_v1'
         ? `旧版配置预判 · 学习权重 ${show(n(runtime,'future_configuration_weight'))}`
         : runtime.future_configuration_policy==='off' ? '关闭' : '未记录'],
-      ['微调范围',({all:'全部参数',music_reading:'音乐读取连接'})[runtime.finetune_scope]||'未记录'],
+      ['微调范围',({all:'全部参数',music_reading:'音乐读取连接',intent_only:'仅编排构思'})[runtime.finetune_scope ?? settings.finetune_scope]||'未记录'],
       ['音频特征',runtime.audio_backend||'未记录']]],
     ['吞吐与计时（本次运行累计）',[
       ['token / 秒',show(n(metrics,'tokens_per_sec'),1)],['片段 / 秒',show(n(metrics,'samples_per_sec'),1)],
@@ -1142,6 +1177,34 @@ function composerV2TrainingView(task) {
       ['训练写法 loss',show(n(metrics,'future_configuration_loss'))],
       ['验证写法 loss',show(n(complete,'validation_future_configuration_loss'))]];
     cards.push(['局部写法学习',rows]);
+  }
+  if((runtime.intent_policy ?? config.intent_policy ?? settings.intent_policy)==='phrase_intent_v1') {
+    cards.push(['编排构思学习',[
+      ['训练构思 loss',show(n(metrics,'intent_loss'))],
+      ['验证构思 loss',show(n(complete,'validation_intent_loss'))],
+      ['构思监督覆盖率',show(n(metrics,'intent_teacher_coverage'))],
+      ['构思引导强度',show(n(metrics,'intent_execution_strength'))],
+      ['候选分数改变量',show(n(metrics,'intent_logit_shift'))],
+      ['验证误差（原示范 / 倒序示范）',show(n(complete,'validation_intent_reconstruction_loss'))+' / '+show(n(complete,'validation_intent_shuffled_support_loss'))]]]);
+  }
+  if (handPolicyNames[runtime.hand_plan_policy ?? config.hand_plan_policy ?? settings.hand_plan_policy]) {
+    const calibration=complete?.validation_hand_plan_calibration;
+    const rows=[['训练动作 loss',show(n(metrics,'hand_plan_loss'))],
+      ['验证动作 loss',show(n(complete,'validation_hand_plan_loss'))]];
+    if (calibration) {
+      rows.push(['可对照的弱标注触点',String(calibration.weak_contacts)],
+        ['左右手概率均方误差 / 各半基线',show(calibration.mean_squared_probability_error)+' / '+show(calibration.neutral_error)]);
+      for(const bin of calibration.bins||[])if(bin.count)rows.push([
+        '模型平均把握 '+Math.round(bin.predicted*100)+'%（'+bin.count+' 个触点）',
+        '算法参照支持 '+Math.round(bin.weak_agreement*100)+'%']);
+    }
+    cards.push(['下一组动作预判 · 与算法参照对照',rows]);
+    if (complete?.validation_hand_memory_evidence) {
+      const names={first_left:'首触点左右手',second_left:'第二触点左右手',same_previous:'前后同手',same_pair:'同拍共手',same_return:'回到原键同手'};
+      const measures=Object.entries(complete.validation_hand_memory_evidence).map(([field,v])=>[
+        names[field],`较强 ${v.strong} / 可评估 ${v.evaluated}，与弱标注分歧 ${v.weak_disagreements}`]);
+      cards.push(['写完后的手顺读出',measures]);
+    }
   }
   const spatial=runtime.spatial_policy ?? config.spatial_policy ?? settings.spatial_policy;
   const checks=new Map();
@@ -1820,7 +1883,7 @@ let restoredSettingNotice = "";
 // and every training control are deliberately absent: resetting the generation
 // panel must never endanger a training configuration the user settled on.
 const GENERATION_PARAM_FIELDS = [
-  "v2GenerateConfigurationRecovery", "v2RadarStyleGuidance", "v2GenerateEosSuppression",
+  "v2GenerateConfigurationRecovery", "v2RadarStyleGuidance", "v2GenerateEosSuppression", "v2GenerateRecoverMusicGaps", "v2GenerateIntentMode",
   "v2EvalManifest", "v2EvalLimitCharts", "v2EvalMaxBatches", "v2EvalTimingRollouts", "v2EvalCpuThreads", "v2EvalWindowSampling", "v2EvalCheckTrainingOverlap", "v2EvalWritingProbe", "v2EvalBatchManifest", "v2AuditInput",
   "v2GenerateRecordCandidateProbabilities", "v2GenerateTemperature", "v2GenerateTopP", "v2GenerateActionTemperature", "v2GenerateActionTopP", "v2GenerateOnsetStrength", "v2GenerateReferenceStrength", "v2GenerateRecentConfigurationStrength", "v2GenerateInterceptTapOnSlide", "v2GenerateTapOnSlideThresholdMs", "v2GenerateInterceptSlideHeadTap", "v2GenerateForwardFeasibility", "v2GenerateForwardTapOnSlideMs", "v2GenerateTouchReachabilityPolicy", "v2GenerateTouchCoholdRadius", "v2GenerateSelfRefine", "v2GenerateCandidates", "v2GenerateCount", "v2GenerateParallel", "v2GenerateWindowRetries", "v2GenerateDevice", "v2GenerateMaxEvents", "v2GenerateRollbackWindows", "v2GenerateExhaustionPolicy", "v2GenerateCpuThreads", "v2GenerateAutoFirst", "v2GenerateTempoDetection", "v2GeneratePhraseSearch", "v2GeneratePhraseBeats", "v2GeneratePhraseCommitBeats", "v2GeneratePhraseRankPolicy", "v2GenerateTempoOctavePolicy", "v2GenerateDownbeatAlignment",
   "tempoMode", "division",                                  // 节拍与时间轴
@@ -1918,7 +1981,7 @@ const qualityState = { items: [], page: 1, pageSize: 25, pages: 1, total: 0, fol
 // sources feed training, while activeDataset is the source currently being
 // browsed/annotated. This prevents a merged training manifest from hiding the
 // origin of a quality label.
-const datasetWorkspaceState = { items: [], selected: new Set(), autoQualityExcluded: new Set(), activePath: "", catalog: null, catalogRequest: 0, selectionTouched: false, view: "cards", prepared: null, applying: false };
+const datasetWorkspaceState = { items: [], selected: new Set(), autoQualityExcluded: new Set(), mechanicsSources: new Set(), activePath: "", catalog: null, catalogRequest: 0, selectionTouched: false, view: "cards", prepared: null, applying: false };
 const intensityView = { start: 0, end: null, selected: new Set(), gesture: null, spectrogram: null, specSource: null, sectionSelectionKey: "" };
 let settingsSaveTimer = null;
 const preprocessTasks = new Map();
@@ -1930,6 +1993,7 @@ function element(selector) {
 }
 
 async function api(path, body) {
+  if (path === "/api/status" && body === undefined) path += "?summary=1";
   const response = await fetch(path, body === undefined ? { cache: "no-store" } : {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   });
@@ -1967,11 +2031,14 @@ function on(selector, eventName, handler) {
 // one very long scroll of unrelated controls.
 // ---------------------------------------------------------------------------
 function setWorkspaceMode(mode) {
-  const value = mode === "intensity" ? "generation" : ["generation", "quality"].includes(mode) ? mode : "training";
+  const value = mode === "intensity" ? "generation" : ["generation", "batch", "quality"].includes(mode) ? mode : "training";
   document.body.dataset.workspace = value;
   element("#trainingModeTab")?.classList.toggle("active", value === "training");
   element("#qualityModeTab")?.classList.toggle("active", value === "quality");
   element("#generationModeTab")?.classList.toggle("active", value === "generation");
+  element("#batchGenerationModeTab")?.classList.toggle("active", value === "batch");
+  const batchPanel = element("#batchGenerationPanel");
+  if (batchPanel) batchPanel.hidden = value !== "batch";
   element("#intensityModeTab")?.classList.toggle("active", value === "intensity");
   if (value === "intensity") requestAnimationFrame(drawIntensityCurve);
   window.MaichartWorkflow?.setLogsExpanded(false);
@@ -2042,6 +2109,7 @@ function collectSettings() {
   values.__manualTouched = {
     learningRate: element("#learningRate")?.dataset.touched === "1",
     contextTokens: element("#contextTokens")?.dataset.touched === "1",
+    v2FutureConfigurationWeight: element('#v2TrainFutureConfigurationWeight')?.dataset.touched === '1',
   };
   values.__songFormEvidenceProvenance = Object.fromEntries([
     "formQualityProfile", "formPositionAlignmentLossWeight", "formPositionAlignmentToleranceMs",
@@ -2146,6 +2214,8 @@ function restoreSettings() {
   // fields does not silently discard a carefully curated source list.
   try {
     const datasetSaved = JSON.parse(localStorage.getItem(datasetStorageKey));
+    if (Array.isArray(datasetSaved?.mechanics_sources))
+      datasetWorkspaceState.mechanicsSources = new Set(datasetSaved.mechanics_sources.filter(p=>typeof p==='string'));
     if (Array.isArray(datasetSaved?.datasets)) datasetWorkspaceState.selected = new Set(datasetSaved.datasets.map((item) => String(item.manifest || item.path || item)).filter(Boolean));
     if (Array.isArray(datasetSaved?.auto_quality_excluded)) {
       datasetWorkspaceState.autoQualityExcluded = new Set(datasetSaved.auto_quality_excluded.filter(path=>typeof path==='string' && path));
@@ -2237,6 +2307,8 @@ function restoreSettings() {
       || (manualTouched.learningRate === undefined && inferLegacyTouched) ? "1" : "";
   }
   if (contextTokens) contextTokens.dataset.touched = manualTouched.contextTokens === true ? "1" : "";
+  const futureWeight = element('#v2TrainFutureConfigurationWeight');
+  if (futureWeight) futureWeight.dataset.touched = manualTouched.v2FutureConfigurationWeight === true ? '1' : '';
   for (const [id, provenance] of Object.entries(values.__songFormEvidenceProvenance || {})) {
     if (!["formQualityProfile", "formPositionAlignmentLossWeight", "formPositionAlignmentToleranceMs",
       "formPlannerContextSeconds", "formCurveBinSeconds"].includes(id)) continue;
@@ -2319,6 +2391,7 @@ function saveDatasetWorkspace() {
     current.version = 2;
     current.datasets = [...datasetWorkspaceState.selected];
     current.auto_quality_excluded = [...datasetWorkspaceState.autoQualityExcluded];
+    current.mechanics_sources = [...(datasetWorkspaceState.mechanicsSources || [])];
     current.selection_touched = datasetWorkspaceState.selectionTouched;
     current.active_dataset = datasetWorkspaceState.activePath || "";
     current.raw_root = valueOrDefault("#rawRoot", "").trim();
@@ -2898,6 +2971,15 @@ function updateFamilyFields() {
   for(const field of document.querySelectorAll('[data-v2-phrase-search]')) {
     field.hidden=!v2Generation;
     field.querySelector('input,select').disabled=!splitSampling;
+  }
+  const intentEnabled=splitSampling && (!checked || generationInspection.data?.generation_capabilities?.phrase_intent);
+  const intentField=element('[data-v2-phrase-intent]');
+  if(intentField) {
+    intentField.hidden=!v2Generation;
+    intentField.querySelector('select').disabled=!intentEnabled;
+    element('#v2GenerateIntentHelp').textContent=checked && !intentEnabled
+      ? '此检查点未启用编排构思学习。'
+      : '每张谱面从音乐与目标难度选一次构思，写谱过程中沿用。';
   }
   updateV2BatchControls();
   const phraseHelp=element('#v2PhraseSearchHelp');
@@ -4304,7 +4386,7 @@ function updateTrainingControls() {
         node.value=node.dataset.beforeResumeMusicalContext;
         delete node.dataset.beforeResumeMusicalContext;
       }
-      const resourceBudget = ['cuda_memory_budget_gb','audio_cache_gb','save_every','early_stopping_patience','activation_checkpointing','batch_size','grad_accumulation','batch_layout','attention_projection_packing','decoder_flash_attention'].includes(key);
+      const resourceBudget = ['cuda_memory_budget_gb','audio_cache_gb','save_every','early_stopping_patience','activation_checkpointing','batch_size','grad_accumulation','batch_layout','attention_projection_packing','decoder_flash_attention','hand_label_workers'].includes(key);
       node.disabled=(v2Resume && !resourceBudget) || (currentModelFamily()==='chart_composer_v2' && currentTrainingMode()==='finetune' && v2Fixed.has(key));
       node.title=node.disabled?'继承 checkpoint 的固定设置；模型合同变化需要从头训练。':'';
       if(v2Resume && V2_INHERITED_LEARNING_FIELDS.includes(key))
@@ -4312,6 +4394,18 @@ function updateTrainingControls() {
     }
   }
   const v2LocalAudio=element('#v2TrainLocalAudioBlockBeats');
+  const intentField=element('#v2TrainIntentPolicy');
+  if(intentField) {
+    const inspected=checkpointInspection.key===currentCheckpointKey() && checkpointInspection.data?.valid
+      ? checkpointInspection.data : null;
+    const windowModel=currentTrainingMode()!=='fresh' && inspected?.sequence_policy==='window_v1';
+    if(windowModel)intentField.disabled=true;
+    if(windowModel && element('#v2TrainHandPlanPolicy'))element('#v2TrainHandPlanPolicy').disabled=true;
+    element('#v2TrainIntentHelp').textContent=v2Resume
+      ? '断点续训沿用检查点的编排构思设置。'
+      : windowModel ? '此设置适用于连续事件模型。'
+      : '用真人谱面学习乐句走向，生成时据整首音乐和目标难度选构思。从已有模型启用时请选择微调和新输出目录。';
+  }
   const decayEnd=element('#v2TrainLrDecayEndStep');
   if(decayEnd && element('#v2TrainLrSchedule')?.value==='constant')decayEnd.disabled=true;
   const prefixMode=element('#v2TrainGeneratedPrefixMode');
@@ -4770,7 +4864,11 @@ function composerGenerationSummary(task) {
       : '';
     const rankPolicy=report.phrase_search?.ranking_policy??report.phrase_search?.rank_policy;
     const rankSummary=rankPolicy==='music_plan_v1'?'按音乐与预测动作选优；':rankPolicy==='music_flow_v1'?'按音乐选优；':rankPolicy==='likelihood_veto_v1'?'似然重排＋手感底线降序；':rankPolicy==='comfort_v2'?'左右手手感评分；':'';
-    return `Composer v2；实际 seed ${report.seed??settings.seed??"未记录"}；${settingsSummary}${rankSummary}候选数 ${report.candidates??settings.candidates??"未记录"}；${scope}冲突恢复预算 ${report.recovery_budget??report.rollback_windows??settings.rollback_windows??2} 次；全曲实际撤回 ${report.rollbacks?.length??0} 次，Hold时值修复 ${report.duration_repairs?.length??0} 次；放行冲突事件 ${report.accepted_with_conflicts_count??0} 个；详见 .composer_v2.json 和冲突报告，仍需试听与游玩检查。`;
+    const intent=report.phrase_intent;
+    const intentSummary=({selected:intent?.max_logit_shift>0?'构思已引导局部试写；':'已选编排构思；',
+      abstained:'构思未通过适用性判断；'})[intent?.status]
+      ?? (intent?.requested==='off'?'已关闭编排构思；':'');
+    return `Composer v2；实际 seed ${report.seed??settings.seed??"未记录"}；${settingsSummary}${rankSummary}${intentSummary}候选数 ${report.candidates??settings.candidates??"未记录"}；${scope}冲突恢复预算 ${report.recovery_budget??report.rollback_windows??settings.rollback_windows??2} 次；全曲实际撤回 ${report.rollbacks_count??report.rollbacks?.length??0} 次，Hold时值修复 ${report.duration_repairs_count??report.duration_repairs?.length??0} 次；放行冲突事件 ${report.accepted_with_conflicts_count??0} 个；详见 .composer_v2.json 和冲突报告，仍需试听与游玩检查。`;
   }
   if (task.kind !== "composer_generate") return null;
   const result=task.result||{},report=result.composer_report||{},settings=result.effective_settings||{};
@@ -5266,7 +5364,59 @@ function selectedDatasetItems() {
   return datasetWorkspaceState.items.filter((item) => datasetWorkspaceState.selected.has(datasetKey(item)));
 }
 
+function effectiveHandPolicy() {
+  const choice = valueOrDefault('#v2TrainHandPlanPolicy','auto');
+  if (currentTrainingMode()!=='resume' && choice!=='auto') return choice;
+  return currentTrainingMode()!=='fresh' && checkpointInspection.key===currentCheckpointKey()
+    && checkpointInspection.data?.model_config?.hand_plan_policy || 'off';
+}
+function handPlanEnabled() {
+  return Boolean(handPolicyNames[effectiveHandPolicy()]);
+}
+
+function mechanicsTrainingSources(manifests, includeResume=false) {
+  if (currentModelFamily()!=='chart_composer_v2') return [];
+  if (currentTrainingMode()==='resume') {
+    if (!includeResume || checkpointInspection.key!==currentCheckpointKey()) return [];
+    const inherited=checkpointInspection.data?.mechanics_manifests || [];
+    return manifests.filter(path=>inherited.some(p=>sameAuditManifest(p,path)));
+  }
+  return manifests.filter(p=>datasetWorkspaceState.mechanicsSources.has(p));
+}
+
+function renderMechanicsSources() {
+  const memory=effectiveHandPolicy().startsWith('contact_memory_');
+  for (const id of ['v2HandLimitField','v2HandWorkersField']) {
+    const field=element('#'+id);
+    if (field) field.hidden=!memory;
+  }
+  const group=element('#v2MechanicsSources');
+  if (!group) return;
+  const items=selectedDatasetItems().filter(i=>i.manifest && i.prepared!==false);
+  const hasRoles=mechanicsTrainingSources(items.map(i=>i.manifest),true).length>0;
+  const enabled=currentModelFamily()==='chart_composer_v2' && (handPlanEnabled() || hasRoles);
+  group.hidden=!enabled;
+  if (!enabled) return;
+  const resume=currentTrainingMode()==='resume';
+  const inherited=checkpointInspection.data?.mechanics_manifests || [];
+  const list=element('#v2MechanicsSourceList');
+  const key=JSON.stringify([items.map(i=>[i.manifest,i.name]),resume]);
+  if (key!==list.dataset.sourceKey) {
+    list.dataset.sourceKey=key;
+    list.innerHTML=items.map(i=>`<label class="field">${escapeHtml(i.name || i.manifest)}<select data-mechanics-source="${escapeHtml(i.manifest)}"><option value="full">完整学习</option><option value="mechanics">仅练动作</option></select></label>`).join('');
+  }
+  for (const select of list.querySelectorAll('select')) {
+    select.disabled=resume;
+    const path=select.dataset.mechanicsSource;
+    select.value=(resume?inherited.some(p=>sameAuditManifest(p,path)):datasetWorkspaceState.mechanicsSources.has(path))?'mechanics':'full';
+  }
+  element('#v2MechanicsSourceHelp').textContent=resume?'续训沿用上次保存的用途。':
+    hasRoles && !handPlanEnabled()?'选中的来源含「仅练动作」。请开启「下一组动作预判」，或将该来源改为「完整学习」。':
+    items.length?'精选谱可用「完整学习」。普通谱可用「仅练动作」，只训练动作预判。至少保留一个完整学习来源。':'当前单份清单按保存的用途学习。要给多个谱库分别设置用途，请先选择本次训练来源。';
+}
+
 function renderV2AutoQualitySources() {
+  if (element('#v2MechanicsSources') && typeof renderMechanicsSources==='function') renderMechanicsSources();
   const group=element('#v2AutoQualitySources');
   if (!group) return;
   const items=selectedDatasetItems().filter(item=>item.manifest && item.prepared!==false);
@@ -5339,7 +5489,8 @@ async function composeSelectedDatasets() {
     const family = currentModelFamily();
     let data;
     try {
-      data = await api("/api/datasets/compose", { manifests, dataset_paths: paths, datasets: items, model_family: family });
+      data = await api("/api/datasets/compose", { manifests, dataset_paths: paths, datasets: items, model_family: family,
+        mechanics_manifests: mechanicsTrainingSources(manifests) });
     } catch (error) {
       if (!String(error.message || "").match(/404|Not Found|不存在|未找到/i)) throw error;
       throw new Error("当前 WebUI 后端尚未提供多数据集合并接口，请重启/更新服务后再应用多选数据集。");
@@ -5598,7 +5749,7 @@ const TRAINING_PREVIEW_KINDS = {
 function trainingSourcePreviewOptions() {
   if (currentModelFamily() !== "chart_composer_v2") return null;
   const payload = composerV2TrainingPayload();
-  const keys = ["mode", "quality_enabled", "auto_quality_policy", "auto_quality_manifests", "difficulty_source", "min_level", "max_level",
+  const keys = ["mode", "quality_enabled", "auto_quality_policy", "auto_quality_manifests", "mechanics_manifests", "hand_plan_policy", "difficulty_source", "min_level", "max_level",
     "min_declared_level", "difficulty_slots", "limit_charts", "cache_dir", "init_checkpoint",
     "validation_source", "validation_manifest", "holdout_fraction", "seed", "open_mdp_dir", "chartgate_dir"];
   return Object.fromEntries(keys.filter(key => payload[key] !== undefined).map(key => [key, payload[key]]));
@@ -5673,6 +5824,7 @@ function renderTrainingSourcePreviewOverview(data, sourceNames) {
   const sourceRows = (inc.by_source || []).map(src => {
     const pct = (Number(src.weight_share || 0) * 100).toFixed(1) + "%";
     const tierNote = [
+      src.mechanics_charts ? `仅练动作 ${src.mechanics_charts}` : "",
       src.boosted_charts ? `加权 ${src.boosted_charts}` : "",
       src.standard_charts ? `整谱 ${src.standard_charts}` : "",
       src.masked_charts ? `局部/屏蔽 ${src.masked_charts}` : "",
@@ -5805,7 +5957,7 @@ function renderTrainingSourcePreviewPage(reset = false) {
 async function inspectManifest({ preview = true } = {}) {
   assertTrainingSelection();
   const previewOptions = preview ? trainingSourcePreviewOptions() : null;
-  const {auto_quality_manifests: autoQualityManifests,...previewConfig}=previewOptions || {};
+  const {auto_quality_manifests: autoQualityManifests,mechanics_manifests: mechanicsManifests,...previewConfig}=previewOptions || {};
   if (!previewOptions) await assertDatasetBackend();
   const sourcePaths = trainingSourcePaths();
   const manifest = sourcePaths.manifest;
@@ -5832,6 +5984,7 @@ async function inspectManifest({ preview = true } = {}) {
       ...sourcePaths, manifests, dataset_paths:items.map(item=>item.path).filter(Boolean), model_family:modelFamily,
       ...(previewOptions ? {training_source_preview:previewConfig} : {}),
       ...(autoQualityManifests===undefined ? {} : {auto_quality_manifests:autoQualityManifests}),
+      ...(mechanicsManifests===undefined ? {} : {mechanics_manifests:mechanicsManifests}),
     });
   } catch (error) {
     if (request === manifestRequest) {
@@ -6810,6 +6963,8 @@ async function submitTrain(options = {}) {
     if(options.autoPreprocess)throw new Error("Composer v2 请先准备训练 manifest");
     const backend=await api("/api/status");
     assertV2AutoQualitySources(payload,backend.training_capabilities);
+    if((payload.intent_policy ?? 'auto')!=='auto' && !backend.training_capabilities?.composer_v2_phrase_intent)
+      throw new Error('显式选择编排构思学习需要新版 WebUI 后台。');
     if(payload.mode!=='resume' && payload.musical_context && payload.musical_context!=='off'
         && backend.training_capabilities?.composer_v2_musical_context!==true)
       throw new Error('按音乐组织配置需要新版 WebUI 后台，请重启后台后提交。');
@@ -8976,6 +9131,7 @@ if (intensityCurveState.profile) {
     if (!target || !target.id || target.type === "file") return;
     if (target.id === "learningRate") target.dataset.touched = "1";
     if (target.id === "contextTokens") target.dataset.touched = "1";
+    if (target.id === 'v2TrainFutureConfigurationWeight') target.dataset.touched = '1';
     if (["formQualityProfile", "formPositionAlignmentLossWeight", "formPositionAlignmentToleranceMs",
       "formPlannerContextSeconds", "formCurveBinSeconds"].includes(target.id)) markSongFormEvidenceInput(target);
     if (target.id === "fineNoteStrength") {
@@ -9073,6 +9229,17 @@ on('#trainingCheckpointPath','input',()=>{
   }
 });
 on("#v2TrainQualityEnabled", "change", () => {updateTrainingControls();saveSettings();});
+on('#v2TrainHandPlanPolicy','change',()=>{renderMechanicsSources();invalidateTrainingSourcePreview(false);saveSettings();});
+on('#v2MechanicsSourceList','change',event=>{
+  const select=event.target;
+  const path=select.dataset?.mechanicsSource;
+  if (!path || select.disabled || currentTrainingMode()==='resume') return;
+  if (select.value==='mechanics') datasetWorkspaceState.mechanicsSources.add(path);
+  else datasetWorkspaceState.mechanicsSources.delete(path);
+  datasetWorkspaceState.prepared=null;
+  saveDatasetWorkspace();
+  invalidateTrainingSourcePreview(false);
+});
 on('#v2AutoQualitySourceList','change',event=>{
   const input=event.target;
   const path=input.dataset?.autoQualitySource;

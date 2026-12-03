@@ -1,18 +1,21 @@
 """Exercise real fresh/resume training and fixed checkpoint validation on CPU."""
 import contextlib
 import gc
+import hashlib
 import io
 import json
 from pathlib import Path
+import shutil
 import tempfile
 import wave
+from unittest.mock import patch
 import numpy as np
 import torch
 from maichart.composer_v2.train import parser, train
 from maichart.composer_v2.checkpoint import inspect_payload
 
 
-def run(root, output, maximum, resume=False):
+def run(root, output, maximum, resume=False, *, parent=None, seed=0, log_interval=1):
     arguments = ['--manifest', str(root/'train.json'), '--validation-manifest', str(root/'dev.json'),
         '--checkpoint-dir', str(output), '--cache-dir', str(root/'cache'),
         '--device', 'cpu', '--prepare-device', 'cpu', '--precision', 'fp32', '--audio-backend', 'native',
@@ -25,8 +28,8 @@ def run(root, output, maximum, resume=False):
         '--onset-readout', 'off', '--auto-quality-policy', 'off', '--condition-policy', 'level_only_v1',
         '--epochs', '2', '--lr', '.00015', '--warmup-steps', '0', '--dropout', '.1',
         '--checkpoint-interval-steps', '2', '--validation-max-batches', '1',
-        '--log-interval', '1', '--max-steps', str(maximum), '--save-every', '0', '--early-stopping-patience', '0']
-    if resume: arguments += ['--resume', str(output/'composer_v2_last.pt')]
+        '--log-interval', str(log_interval), '--seed', str(seed), '--max-steps', str(maximum), '--save-every', '0', '--early-stopping-patience', '0']
+    if resume: arguments += ['--resume', str(parent or output/'composer_v2_last.pt')]
     stream = io.StringIO()
     try:
         with contextlib.redirect_stdout(stream): train(parser().parse_args(arguments))
@@ -91,7 +94,69 @@ def main():
         for expected, actual in zip(full_checks, first_checks+last_checks):
             for key in ('optimizer_steps', 'validation_loss', 'validation_phase_loss', 'validation_nonphase_time_loss'):
                 assert expected[key] == actual[key], (key, expected[key], actual[key])
+        check_recovery(root)
         print('PASS: real checkpoint validation at steps 2/4/6; best uses fixed CE; fresh + resume weights/metrics match exactly.')
+
+
+def check_recovery(root):
+    from maichart.composer_v2.model import ComposerV2
+    from maichart.composer_v2.training_output import WEIGHTS
+    source = root/'split'/'composer_v2_last.pt'
+    destination = root/'other'
+    run(root, destination, 2, seed=37)
+    def hashes():
+        return [hashlib.sha256((destination/name).read_bytes()).hexdigest() for name in WEIGHTS]
+    before = hashes()
+    for folder, limit, expected in [(destination, 7, '已有'), (root/'split', 6, '累计尝试')]:
+        try:
+            run(root, folder, limit, resume=True, parent=source)
+        except ValueError as exc:
+            assert expected in str(exc), exc
+        else:
+            raise AssertionError('Unsafe resume was accepted')
+    assert hashes() == before
+    mixed = root/'old_mixed_directory'
+    mixed.mkdir()
+    for name in WEIGHTS:
+        shutil.copy2((destination if 'best' in name else source.parent)/name, mixed/name)
+    try:
+        run(root, mixed, 7, resume=True)
+    except ValueError as exc:
+        assert '历史最佳权重' in str(exc)
+    else:
+        raise AssertionError('Previously mixed weights were accepted')
+    continued, _ = run(root, root/'empty', 7, resume=True, parent=source)
+    assert continued['training_state']['optimizer_steps'] == 7
+
+    normal_loss = ComposerV2.loss
+    successes = []
+    for cadence in (1, 2, 20):
+        attempts = 0
+        def injected(model, *args):
+            nonlocal attempts
+            loss, metrics = normal_loss(model, *args)
+            if model.training:
+                attempts += 1
+                if attempts == 1 or cadence == 20:
+                    loss = loss * float('nan')
+            return loss, metrics
+        folder = root/f'nonfinite_{cadence}'
+        with patch.object(ComposerV2, 'loss', injected), contextlib.redirect_stdout(io.StringIO()):
+            if cadence == 20:
+                try:
+                    run(root, folder, 3, log_interval=cadence)
+                except RuntimeError as exc:
+                    assert '全部跳过' in str(exc)
+                else:
+                    raise AssertionError('Zero-update run reported success')
+                assert not list(folder.glob('*.pt'))
+            else:
+                result, _ = run(root, folder, 3, log_interval=cadence)
+                assert result['training_state']['optimizer_steps'] == 2
+                successes.append(result['model_state_dict'])
+    for key, tensor in successes[0].items():
+        torch.testing.assert_close(tensor, successes[1][key], rtol=0, atol=0)
+    print('PASS: wrong directory and exhausted budget rejected, empty destination resumes, skipped updates respect the actual work.')
 
 
 if __name__ == '__main__':

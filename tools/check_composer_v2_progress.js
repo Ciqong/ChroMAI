@@ -5,7 +5,9 @@ const path = require('node:path');
 const vm = require('node:vm');
 const source = fs.readFileSync(path.join(__dirname, '../src/maichart/webui/static/app.js'), 'utf8');
 function extract(start, end) { return source.slice(source.indexOf(`function ${start}(`), source.indexOf(`function ${end}(`)); }
-const definitions = extract('trainingMetricNumber', 'formatTrainingMetricCount') +
+const handPolicyDefinition = source.match(/^const handPolicyNames = \{[^}]+\};/m)?.[0];
+assert.ok(handPolicyDefinition, 'Missing hand policy names in app.js');
+const definitions = handPolicyDefinition + '\n' + extract('trainingMetricNumber', 'formatTrainingMetricCount') +
   extract('composerV2TrainingView', 'renderComposerV2TrainingMetrics');
 const rows = [500, 1000].map((step, index) => ({stage: 'checkpoint_validation', optimizer_steps: step,
   epoch: 1, batch: step*4, total: 10000, validation_loss: .8+index*.1,

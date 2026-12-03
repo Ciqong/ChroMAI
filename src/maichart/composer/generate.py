@@ -665,7 +665,7 @@ def _compile_composer_chart(points, tempo, first, condition):
                      *(change.beat for change in tempo)])
     export_end=Fraction(math.ceil(last_anchor)+1)
     return compile_event_points(points,tempo_changes=tempo,first=first,
-        end_beat=export_end,level=str(condition.level),difficulty=condition.difficulty)
+        end_beat=export_end,level=str(condition.level),difficulty=condition.difficulty,player_compatible=True)
 
 
 def _anti_repetition_logit_bias(recent_history, beat, bits, button_bits, *, device, policy=REPETITION_GUARD_POLICY, per_lane_runs=False, repetition_clock=None):

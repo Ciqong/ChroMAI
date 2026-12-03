@@ -156,9 +156,23 @@ class TaskState:
                 except (OSError, ValueError):
                     self._handle = None  # disk problem: keep the run, lose the file
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, summary=False) -> dict[str, Any]:
         with self.lock:
             result = dict(self.result)
+            report = result.get('composer_v2_report')
+            if summary and isinstance(report, dict):
+                fields = ('timing', 'seed', 'candidates', 'sampling_policy', 'recovery_budget_scope',
+                          'recovery_budget', 'rollback_windows', 'accepted_with_conflicts_count', 'conflict_report')
+                brief = {k: report[k] for k in fields if k in report}
+                for key, names in (('phrase_search', ('ranking_policy', 'rank_policy')),
+                                   ('phrase_intent', ('status', 'requested', 'max_logit_shift')),
+                                   ('music_gap_recovery', ('count',)),
+                                   ('rhythm_structure', ('context_refreshes', 'refreshes_with_reference', 'mean_reference_score'))):
+                    if isinstance(report.get(key), dict):
+                        brief[key] = {k: report[key][k] for k in names if k in report[key]}
+                for key in ('rollbacks', 'duration_repairs'):
+                    brief[key + '_count'] = len(report.get(key) or ())
+                result['composer_v2_report'] = brief
             if self.kind == 'composer_v2_generate' and self.status == 'running':
                 from maichart.composer_v2.generation_progress import suspected_stalls
                 result['composer_v2_generation_stalls'] = suspected_stalls(result)
@@ -243,11 +257,19 @@ class WebUIHandler(BaseHTTPRequestHandler):
             return self._serve_static("composer.html")
         if parsed.path in {"/app.js", "/v2_intensity.js", "/chart_preview.js", "/candidate_feedback.js", "/review_exchange.js", "/styles.css", "/workspace.js", "/workspace.css",
                            "/workspace_logs.js", "/workspace_logs.css", "/form_lab.js", "/form_lab.css",
-                           "/composer.js", "/composer.css", "/reference_tempo.js"}:
+                           "/composer.js", "/composer.css", "/reference_tempo.js",
+                           "/generation_queue.js", "/generation_queue.css"}:
             return self._serve_static(parsed.path.lstrip("/"))
+        if parsed.path == '/api/composer-v2/generation_queue':
+            from maichart.webui import generation_queue
+            queue_id = parse_qs(parsed.query).get('id', [''])[0]
+            state = generation_queue.status(queue_id, runtime=sys.modules[__name__])
+            return self._json_response(state if state is not None else {'error': '批量任务不存在'},
+                                       HTTPStatus.OK if state is not None else HTTPStatus.NOT_FOUND)
         if parsed.path.startswith('/miaview/') or parsed.path.startswith('/api/preview/'):
             return self._chart_preview(parsed)
         if parsed.path == "/api/status":
+            summary = parse_qs(parsed.query).get('summary') == ['1']
             return self._json_response(
                 {
                     "workspace": str(WEBUI_ROOT),
@@ -311,8 +333,12 @@ class WebUIHandler(BaseHTTPRequestHandler):
                                               "composer_v2_phrase_rank_policy": True,
                                               "composer_v2_motion_writing": True,
                                               "composer_v2_spatial_policy": True,
+                                              "composer_v2_hand_plan": True,
+                                              "composer_v2_hand_memory": True,
+                                              "composer_v2_phrase_intent": True,
                                               "composer_v2_radar_style_guidance": True,
                                               "composer_v2_eos_suppression": True,
+                                              "composer_v2_music_gap_recovery": True,
                                               "composer_v2_timing_calibration": True,
                                               "composer_v2_feasibility_options": True,
                                               "composer_v2_auto_quality": True,
@@ -346,7 +372,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
                     "density_feedback_capability": True,
                     "playability_engine": engine_status(),
                     "playability_policy_version": 3,
-                    "tasks": [_task.to_dict() for _task in _all_tasks()],
+                    "tasks": [_task.to_dict(summary=summary) for _task in _all_tasks()],
                     "datasets": _uploaded_datasets(),
                     "extractions": {key: dict(value) for key, value in _EXTRACTIONS.items()},
                 }
@@ -406,6 +432,10 @@ class WebUIHandler(BaseHTTPRequestHandler):
                 if operation == "train": return composer_v2_api.start_train(self, payload, runtime=sys.modules[__name__])
                 if operation == "chartgate_setup": return composer_v2_api.start_chartgate_setup(self, payload, runtime=sys.modules[__name__])
                 if operation == "generate": return composer_v2_api.start_generate(self, payload, runtime=sys.modules[__name__])
+                if operation in ('generation_queue_preview', 'generation_queue'):
+                    from maichart.webui import generation_queue
+                    action = generation_queue.preview if operation.endswith('_preview') else generation_queue.start
+                    return action(self, payload, runtime=sys.modules[__name__])
                 if operation == "curve": return composer_v2_api.start_curve(self, payload, runtime=sys.modules[__name__])
                 if operation == "media": return composer_v2_api.start_media(self, payload, runtime=sys.modules[__name__])
                 if operation == "evaluate": return composer_v2_api.start_evaluate(self, payload, runtime=sys.modules[__name__])
@@ -768,9 +798,18 @@ class WebUIHandler(BaseHTTPRequestHandler):
                 task_id=query.get('id',[''])[0]
                 return self._json_response(chart_preview.describe_timeline(task_id,query.get('version',[''])[0],
                     project=PROJECT_ROOT,log_root=LOG_ROOT,task=_get_task(task_id)))
+            if parsed.path=='/api/preview/hands':
+                body=chart_preview.hand_phrase_view(query).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type','text/html; charset=utf-8')
+                self.send_header('Cache-Control','no-store')
+                self.send_header('Content-Length',str(len(body)))
+                self.end_headers()
+                if not head:self.wfile.write(body)
+                return
             if parsed.path=='/api/preview/resource':
                 path=chart_preview.resource_path(query.get('id',[''])[0])
-                return chart_preview.serve_file(self,path,head=head)
+                return chart_preview.serve_file(self,path,head=head,playback=True)
             return self._json_response({'error':'预览接口不存在'},404)
         except FileNotFoundError as exc:return self._json_response({'error':str(exc)},404)
         except (OSError,ValueError,KeyError,TypeError) as exc:return self._json_response({'error':str(exc)},400)
@@ -1917,30 +1956,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
         task = _get_task(str(payload.get("task_id", "")))
         if task is None:
             raise ValueError("任务不存在")
-        with task.lock:
-            process = None
-            if task.status not in {"completed", "failed", "cancelled"} and not task.cancel_pending:
-                task.cancel_requested = True
-                task.status = "cancelling"
-                task.message = "正在取消，等待当前阶段退出"
-                process = task.process
-                task.cancel_error = None
-                task.cancel_pending = process is not None
-        if process is not None and process.poll() is None:
-            from maichart.webui.subprocess_control import terminate_task_process
-            try:
-                terminate_task_process(process)
-            except Exception as exc:
-                with task.lock:
-                    if task.status == "cancelling":
-                        task.cancel_error = str(exc)
-                        task.message = "取消失败，任务尚未确认停止；可重试取消"
-            finally:
-                with task.lock:
-                    task.cancel_pending = False
-        elif process is not None:
-            with task.lock:
-                task.cancel_pending = False
+        _request_task_cancel(task)
         self._json_response(task.to_dict())
 
     def _upload(self) -> None:
@@ -2351,6 +2367,37 @@ def _finish_cancelled_unlocked(task: TaskState, *, exit_code=None) -> None:
     _close_task_log(task, status="cancelled", exit_code=exit_code)
 
 
+def _request_task_cancel(task: TaskState) -> None:
+    with task.lock:
+        if task.status in {"completed", "failed", "cancelled"} or task.cancel_pending:
+            return
+        task.cancel_requested = True
+        task.status = "cancelling"
+        task.message = "正在取消，等待当前阶段退出"
+        process = task.process
+        task.cancel_error = None
+        task.cancel_pending = process is not None
+        child_id = task.result.get('active_task_id') if task.kind == 'composer_v2_generation_queue' else None
+    if child_id:
+        child = _get_task(child_id)
+        if child is not None:
+            _request_task_cancel(child)
+    if process is None:
+        return
+    try:
+        if process.poll() is None:
+            from maichart.webui.subprocess_control import terminate_task_process
+            terminate_task_process(process)
+    except Exception as exc:
+        with task.lock:
+            if task.status == "cancelling":
+                task.cancel_error = str(exc)
+                task.message = "取消失败，任务尚未确认停止；可重试取消"
+    finally:
+        with task.lock:
+            task.cancel_pending = False
+
+
 def _finish_if_cancelled(task: TaskState) -> bool:
     with task.lock:
         if task.cancel_requested:
@@ -2705,7 +2752,7 @@ def _collect_task_results(task: TaskState, result_paths: list[Path]) -> None:
                     if chart.get('log'):paths.append(Path(chart['log']))
                     if chart.get('candidate_audit'):paths.append(Path(chart['candidate_audit']))
                     if chart.get('status') == 'completed':
-                        paths.extend(Path(chart[key]) for key in ('output', 'package_audio', 'report') if chart.get(key))
+                        paths.extend(Path(chart[key]) for key in ('output', 'package_chart', 'package_audio', 'report') if chart.get(key))
                     elif chart.get('diagnostic'):
                         paths.append(Path(chart['diagnostic']))
             except (OSError, ValueError, TypeError) as exc:
@@ -2734,7 +2781,7 @@ def _collect_task_results(task: TaskState, result_paths: list[Path]) -> None:
         batch = task.result.get('composer_v2_batch', {})
         labels = {}
         for chart in batch.get('charts', []):
-            for key in ('output', 'report', 'diagnostic'):
+            for key in ('output', 'package_chart', 'package_audio', 'report', 'diagnostic'):
                 if chart.get(key):
                     path = Path(chart[key])
                     labels[path] = f"第{chart['index']}张 · seed {chart['seed']} · {path.name}"
@@ -2878,6 +2925,13 @@ def _prepare_training_sources(payload: dict[str, Any], *, preview_root: Path | N
     manifests = payload.get("manifests")
     auto_quality_manifests = payload.get("auto_quality_manifests")
     prepare_options = {}
+    roles = payload.get("mechanics_manifests")
+    if roles:
+        if not isinstance(roles, list) or any(not isinstance(p, str) or not p.strip() for p in roles):
+            raise ValueError("仅练动作的来源必须是训练清单路径列表")
+        if not manifests or payload.get("auto_preprocess"):
+            raise ValueError("请先勾选本次联合训练的来源")
+        prepare_options["mechanics_manifests"] = [str(_resolve_path(p)) for p in roles]
     if auto_quality_manifests is not None:
         if _requested_model_family(payload) != COMPOSER_V2_MODEL_FAMILY:
             raise ValueError("按来源采用自动体检仅适用于 Composer v2")

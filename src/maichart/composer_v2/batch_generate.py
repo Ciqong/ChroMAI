@@ -66,9 +66,12 @@ def _generate_one(item,index,**overrides):
             report=str(output.with_suffix('.composer_v2.json')),events=metadata.get('events'),
             sha256=_digest(output),accepted_with_conflicts_count=metadata.get('accepted_with_conflicts_count',0))
         if getattr(item, 'song_package', False):
-            from .song_package import track_path
-            entry['package_audio'] = str(track_path(item.audio, output.parent))
+            from .song_package import package_paths
+            chart, audio = package_paths(item.audio, output)
+            entry.update(package_chart=str(chart), package_audio=str(audio))
         audit=metadata.get('candidate_probability_audit') or {}
+        if 'music_gap_recovery' in metadata:
+            entry['music_gap_retries'] = metadata['music_gap_recovery']['count']
         if audit.get('path'):entry['candidate_audit']=audit['path']
     except Exception as exc:
         traceback.print_exc();entry=_failed(item,index,exc)
