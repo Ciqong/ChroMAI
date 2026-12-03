@@ -14,7 +14,7 @@ import torch
 
 from maichart.event_timing import EventPoint, EventTempo
 from maichart.tempo_clock import TempoClock
-from maichart.generation.event_compile import write_playable_chart
+from .song_package import write_generated_chart
 from maichart.composer.guard import EventGuard
 from .checkpoint import read, inspect_payload
 from .codec import ComponentCodec
@@ -31,6 +31,7 @@ def parser():
     result = argparse.ArgumentParser(description=__doc__)
     for name in ('checkpoint', 'audio', 'output'):
         result.add_argument('--' + name, required=True)
+    result.add_argument('--song-package', action='store_true', help='Export a playable maidata.txt and track audio, preserving a custom output name')
     result.add_argument('--cache-dir', default='cache/chart_composer_v2')
     result.add_argument('--bpm', type=float, default=None, help='Omit to detect tempo changes automatically; use --tempo-map for an explicit clock')
     result.add_argument('--first', type=float, default=None, help='Omit to detect beat phase; explicit zero is preserved')
@@ -406,6 +407,9 @@ def _sampling_policy(args):
 @torch.inference_mode()
 def generate(args, *, model_override=None, payload_override=None, audio_store_override=None, prepared_override=None):
     from .generation_progress import get_progress
+    if getattr(args, 'song_package', False):
+        from .song_package import package_paths
+        package_paths(args.audio, args.output, check=True)
     progress=get_progress(args)
     progress.update(force=True,stage='loading_checkpoint' if payload_override is None else 'generating')
     strength=getattr(args,'intensity_strength',1.)
@@ -622,7 +626,7 @@ def generate(args, *, model_override=None, payload_override=None, audio_store_ov
         difficulty=difficulty,
         default_designer='Composer v2',
     )
-    output = write_playable_chart(args.output, points, tempo_changes=output_tempo, bpm=bpm,
+    output = write_generated_chart(args.output, points, package_audio=audio_path if getattr(args, "song_package", False) else None, tempo_changes=output_tempo, bpm=bpm,
         first=first, end_beat=export_end, title=chart_meta['title'],
         artist=chart_meta['artist'], designer=chart_meta['designer'],
         difficulty=chart_meta['difficulty'], level=chart_meta['level_label'], strict_notes=False, explicit_taps=True)

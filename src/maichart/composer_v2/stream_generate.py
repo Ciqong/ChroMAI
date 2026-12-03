@@ -14,7 +14,7 @@ from .retry_sampling import RejectedEventTree,RetrySpaceExhausted
 from .generate import WindowSampler,_sample,_atom_heads,_new_guard,_check_window,_comfort,_action_sampling,_sampling_policy
 from .audio_metadata import resolve_chart_metadata
 from maichart.event_timing import EventPoint
-from maichart.generation.event_compile import write_playable_chart
+from .song_package import write_generated_chart
 from maichart.composer.event_set_codec import _atoms
 
 
@@ -1168,7 +1168,7 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
     from .tail_guard import cleanup
     points,tail_report=cleanup(points,tempo,first,guard)
     export_end=Fraction(math.ceil(end*config.ticks_per_beat),config.ticks_per_beat)
-    output=write_playable_chart(args.output,points,tempo_changes=[t for t in tempo if t.beat<=end],bpm=tempo[0].bpm,
+    output=write_generated_chart(args.output, points, package_audio=audio_path if getattr(args, "song_package", False) else None,tempo_changes=[t for t in tempo if t.beat<=end],bpm=tempo[0].bpm,
         first=first,end_beat=export_end,title=chart_meta['title'],artist=chart_meta['artist'],
         designer=chart_meta['designer'],difficulty=chart_meta['difficulty'],
         level=chart_meta['level_label'],strict_notes=False,explicit_taps=True)

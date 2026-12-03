@@ -767,7 +767,7 @@ def prepare_generation(payload, *, runtime, inspections=None, preview=False):
     output=_path(payload.get("output") or "outputs/composer_v2/maidata.txt","output")
     cache=_path(payload.get("cache_dir") or "cache/chart_composer_v2","cache_dir")
     settings=dict(checkpoint=str(checkpoint),audio=str(audio),output=str(output),cache_dir=str(cache))
-    args=["-m","maichart.composer_v2.generate"]
+    args=["-m","maichart.composer_v2.generate","--song-package"]
     intent_mode = _choice(payload, 'intent_mode', 'auto', ('auto', 'off'))
     settings['intent_mode'] = intent_mode
     if intent_mode != 'auto':
@@ -983,10 +983,12 @@ def prepare_generation(payload, *, runtime, inspections=None, preview=False):
     import uuid
     directory_tag = '_batch_' if count > 1 else '_'
     root = output.parent / (output.stem + directory_tag + uuid.uuid4().hex[:12])
+    from maichart.composer_v2.song_package import package_paths
     output = root / output.name
+    packaged_chart, packaged_audio = package_paths(audio, output, check=True)
     args[args.index('--output')+1] = str(output)
     settings['output'] = str(output)
-    paths = [output, output.with_suffix('.composer_v2.json')]
+    paths = list(dict.fromkeys([output, packaged_chart, packaged_audio, output.with_suffix('.composer_v2.json')]))
     if record_probabilities:
         paths.append(output.with_suffix('.candidate_audit.jsonl'))
     if count>1:

@@ -2752,7 +2752,7 @@ def _collect_task_results(task: TaskState, result_paths: list[Path]) -> None:
                     if chart.get('log'):paths.append(Path(chart['log']))
                     if chart.get('candidate_audit'):paths.append(Path(chart['candidate_audit']))
                     if chart.get('status') == 'completed':
-                        paths.extend(Path(chart[key]) for key in ('output', 'report') if chart.get(key))
+                        paths.extend(Path(chart[key]) for key in ('output', 'package_chart', 'package_audio', 'report') if chart.get(key))
                     elif chart.get('diagnostic'):
                         paths.append(Path(chart['diagnostic']))
             except (OSError, ValueError, TypeError) as exc:
@@ -2781,7 +2781,7 @@ def _collect_task_results(task: TaskState, result_paths: list[Path]) -> None:
         batch = task.result.get('composer_v2_batch', {})
         labels = {}
         for chart in batch.get('charts', []):
-            for key in ('output', 'report', 'diagnostic'):
+            for key in ('output', 'package_chart', 'package_audio', 'report', 'diagnostic'):
                 if chart.get(key):
                     path = Path(chart[key])
                     labels[path] = f"第{chart['index']}张 · seed {chart['seed']} · {path.name}"
