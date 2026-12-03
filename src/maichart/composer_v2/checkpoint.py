@@ -8,6 +8,7 @@ from pathlib import Path
 import tempfile
 import time
 import torch
+from maichart.levare.family import PHRASE_SCOPES
 from .codec import ComponentCodec
 from . import hand_plan, intent_policy, spatial_policy
 from .conditions import LEVEL_ONLY,RADAR_STYLE,condition_contract,policy_from_config
@@ -109,6 +110,7 @@ def inspect_payload(payload):
             or isinstance(training, dict) and saved_training.get('intent_policy', 'off') != intent):
         errors.append('编排构思设置与模型或训练合同不一致')
     weights = payload.get('model_state_dict')
+    phrase_writer = phrase_selector = False
     if isinstance(weights, dict) and family == 'levare_v1':
         grounded = model_fields.get('levare_action_grounding', False)
         selection = model_fields.get('levare_action_selection', False)
@@ -127,6 +129,25 @@ def inspect_payload(payload):
         if (type(grounded) is not bool or grounded != (local is not None) or
                 grounded and (not isinstance(local, torch.Tensor) or tuple(local.shape) != (32, model_fields.get('d_model')))):
             errors.append('Levare 局部动作编码权重与构思配置不符')
+        free_codes = model_fields.get('levare_phrase_codes', False)
+        free_weights = {k.removeprefix('levare_phrase.'): v for k, v in weights.items() if k.startswith('levare_phrase.')}
+        if type(free_codes) is not bool or free_codes != bool(free_weights):
+            errors.append('Levare 新构思的权重和配置不符')
+        elif free_codes:
+            from maichart.levare.phrase_codes import PhraseCodes
+            width = model_fields.get('d_model')
+            if type(width) is int and width > 0:
+                with torch.device('meta'):
+                    expected = PhraseCodes(width).state_dict()
+                if expected.keys() == free_weights.keys() and all(isinstance(free_weights[k], torch.Tensor)
+                        and expected[k].shape == free_weights[k].shape for k in expected):
+                    writer, selector = (free_weights[k] for k in ('writer_updates', 'selector_updates'))
+                    phrase_writer = writer.device.type != 'meta' and writer.dtype == torch.long and bool(writer > 0)
+                    phrase_selector = phrase_writer and selector.dtype == torch.long and bool(selector > 0)
+                else:
+                    errors.append('Levare 新构思的权重缺失或尺寸不符')
+            else:
+                errors.append('Levare 新构思的模型宽度无效')
     plan=model_fields.get('hand_plan_policy','off')
     if (plan not in hand_plan.CHOICES[1:] or (plan!='off' and not continuous) or
             isinstance(training,dict) and saved_training.get('hand_plan_policy','off')!=plan):
@@ -194,7 +215,8 @@ def inspect_payload(payload):
         errors.append('Ordered future training contract does not match model configuration')
     if (scope not in FINETUNE_SCOPE_CHOICES[1:] or (scope == 'music_reading' and not continuous)
             or (scope == 'intent_only' and intent == 'off')
-            or (scope == 'levare_selection' and not model_fields.get('levare_action_selection'))):
+            or (scope == 'levare_selection' and not model_fields.get('levare_action_selection'))
+            or (scope in PHRASE_SCOPES and not model_fields.get('levare_phrase_codes'))):
         errors.append('Invalid Composer v2 fine-tuning scope')
     if isinstance(config,dict):
         if config.get('attention_normalization', 'off') not in ('off', 'qk_rms_v1'):
@@ -263,6 +285,7 @@ def inspect_payload(payload):
         training_contract=payload.get("training_contract") or {},
         training_capabilities=dict(musical_relation_policy=relation_policy, musical_relation_fraction=relation_fraction,
             intent_policy=intent, hand_plan_policy=plan,
+            levare_phrase_writer=phrase_writer,
             spatial_policy=spatial,
             future_configuration_policy=future_policy, future_configuration_weight=future_weight,
             future_configuration_train_view_fraction=future_train_view_fraction, finetune_scope=scope),
@@ -276,6 +299,7 @@ def inspect_payload(payload):
         sequence_policy=model_fields.get('sequence_policy','window_v1'),
         generation_capabilities=dict(component_sequence=True,fine_note_strength=False,local_onset_guidance=False,
             levare_review=family == 'levare_v1', phrase_intent=family == 'levare_v1' or intent == intent_policy.POLICY,
+            levare_phrase_codes=phrase_selector,
             local_writing_condition=future_policy in AUDIO_WRITING_POLICIES,
             motion_and_entry_condition=future_policy in MOTION_WRITING_POLICIES,
             intensity_curve=model_fields.get('intensity_policy','off') in CURVE_POLICIES,

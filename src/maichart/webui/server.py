@@ -164,7 +164,7 @@ class TaskState:
                           'recovery_budget', 'rollback_windows', 'accepted_with_conflicts_count', 'conflict_report')
                 brief = {k: report[k] for k in fields if k in report}
                 for key, names in (('phrase_search', ('ranking_policy', 'rank_policy')),
-                                   ('phrase_intent', ('status', 'requested', 'max_logit_shift', 'active_operations')),
+                                   ('phrase_intent', ('status', 'requested', 'max_logit_shift', 'active_operations', 'learned_status', 'temperature', 'top_p')),
                                    ('levare_review', ('status', 'accepted_transactions')),
                                    ('music_gap_recovery', ('count',)),
                                    ('rhythm_structure', ('context_refreshes', 'refreshes_with_reference', 'mean_reference_score'))):
@@ -339,6 +339,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
                                               "composer_v2_hand_plan": True,
                                               "composer_v2_hand_memory": True,
                                               "composer_v2_phrase_intent": True,
+                                              "levare_phrase_codes": True,
                                               "composer_v2_radar_style_guidance": True,
                                               "composer_v2_eos_suppression": True,
                                               "composer_v2_music_gap_recovery": True,

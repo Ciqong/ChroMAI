@@ -44,7 +44,10 @@ class ComposerV2Config:
     family: str = 'chart_composer_v2'
     levare_action_grounding: bool = False
     levare_action_selection: bool = False
+    levare_phrase_codes: bool = False
     def __post_init__(self):
+        if type(self.levare_phrase_codes) is not bool or self.levare_phrase_codes and self.family != 'levare_v1':
+            raise ValueError('Unlabelled phrase codes require Levare')
         if type(self.levare_action_selection) is not bool or self.levare_action_selection and not self.levare_action_grounding:
             raise ValueError('Acoustic action selection requires grounded Levare actions')
         if type(self.levare_action_grounding) is not bool or self.levare_action_grounding and self.family != 'levare_v1':
@@ -107,6 +110,8 @@ class ComposerV2Config:
             value.pop('levare_action_grounding')
         if not self.levare_action_selection:
             value.pop('levare_action_selection')
+        if not self.levare_phrase_codes:
+            value.pop('levare_phrase_codes')
         return value
     @classmethod
     def from_dict(cls,value):return cls(**{'condition_policy':'level_only_v1','sequence_policy':'window_v1','audio_layers':2,
@@ -873,6 +878,10 @@ class ComposerV2(nn.Module):
         if rim_features is not None:
             rim_bias=self.spatial_history.rim_bias(projected,score_rows(rim_features)).to(logits.dtype)
             logits.index_add_(-1,self.rim_button_ids,rim_bias)
+        if self.config.levare_phrase_codes:
+            bias = self.free_phrase_component_bias(beats, batch, cache)
+            if bias is not None:
+                logits.index_add_(-1, self.levare_phrase_components, score_rows(bias).to(logits.dtype))
         if intent_plan is not None and intent_plan.strength > 0.:
             candidates = self.intent.component_ids
             residual, strength = self.intent.residual(normalized, value, beats,

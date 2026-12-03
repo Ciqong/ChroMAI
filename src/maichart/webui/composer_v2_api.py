@@ -13,6 +13,7 @@ from maichart.generation.model_compatibility import COMPOSER_V2_FAMILY, COMPOSER
 from maichart.composer_v2 import intent_policy, spatial_policy
 from maichart.composer_v2 import hand_plan
 from maichart.composer_v2.training_memory import POLICIES as MEMORY_POLICIES
+from maichart.levare.family import PHRASE_SCOPES, PHRASE_SELECTOR
 from .composer_api import _path, _int, _float, _arg
 
 FAMILY = COMPOSER_V2_FAMILY
@@ -249,6 +250,8 @@ def _estimate_model(payload, mode):
             intent_policy=intent, previous_intent=config.intent_policy, family=family)
         if scope == 'levare_selection' and not (saved or {}).get('levare_action_grounding'):
             raise ValueError('仅训练选择器需要已有动作编码的 Levare 检查点')
+        if scope in PHRASE_SCOPES and saved is not None:
+            config = replace(ComposerV2Config.from_dict(saved), levare_phrase_codes=True)
         backbone = intent_policy.fixed_backbone_options(payload, saved=saved, scope=scope, resume=mode == 'resume')
     if backbone:
         config = replace(config, intent_policy=intent)
@@ -509,6 +512,8 @@ def start_train(handler,payload,*,runtime):
                                    previous_intent=fixed.get('intent_policy', 'off') if parent else 'off', family=family)
     if scope == 'levare_selection' and not (fixed or {}).get('levare_action_grounding'):
         raise ValueError('仅训练选择器需要已有动作编码的 Levare 检查点')
+    if scope == PHRASE_SELECTOR and not checked.get('training_capabilities', {}).get('levare_phrase_writer'):
+        raise ValueError('请先完成「新构思 · 学整段写法」，再用保存的检查点训练「新构思 · 听歌选写法」。')
     if scope == 'intent_only' and hand != (fixed or {}).get('hand_plan_policy','off'):
         raise ValueError('要更改下一组动作预判，请将微调范围设为「全部参数」或「音乐读取连接」')
     backbone = intent_policy.fixed_backbone_options(payload, saved=fixed if parent else None,
@@ -536,6 +541,8 @@ def start_train(handler,payload,*,runtime):
         prefix_contract = generated_prefix.read_bank(prefix_path).contract(prefix_mode)
     elif payload.get('generated_prefix_bank'):
         raise ValueError('请先选择生成前文实验模式')
+    if scope in PHRASE_SCOPES and (prefix_mode != 'off' or payload.get('levare_preferences')):
+        raise ValueError('新构思从人写的谱面学习。请关闭生成前文和候选偏好输入。')
     if mode == 'resume' and prefix_contract != saved_prefix:
         raise ValueError('断点续训需要沿用保存时的生成前文模式与样本文件')
     relation_requested, relation_policy, relation_fraction = _auxiliary_settings(
@@ -851,7 +858,9 @@ def prepare_generation(payload, *, runtime, inspections=None, preview=False):
     cache=_path(payload.get("cache_dir") or "cache/chart_composer_v2","cache_dir")
     settings=dict(model_family=family,checkpoint=str(checkpoint),audio=str(audio),output=str(output),cache_dir=str(cache))
     args=["-m","maichart.composer_v2.generate","--family",family]
-    intent_mode = _choice(payload, 'intent_mode', 'auto', ('auto', 'off'))
+    intent_mode = _choice(payload, 'intent_mode', 'auto', ('auto', 'off', 'learned'))
+    if intent_mode == 'learned' and not checked.get('generation_capabilities', {}).get('levare_phrase_codes'):
+        raise ValueError('此检查点尚未完成「学整段写法」和「听歌选写法」两步微调。')
     settings['intent_mode'] = intent_mode
     if intent_mode != 'auto':
         _arg(args, '--intent-mode', intent_mode)
@@ -861,6 +870,16 @@ def prepare_generation(payload, *, runtime, inspections=None, preview=False):
     settings['intent_strength'] = intent_strength
     if intent_strength != 1.:
         _arg(args, '--intent-strength', intent_strength)
+    sampling_keys = ('intent_temperature', 'intent_top_p')
+    if any(payload.get(key) is not None for key in sampling_keys):
+        from maichart.levare.phrase_codes import validate_sampling
+        if family != LEVARE_V1_FAMILY or any(isinstance(payload.get(key), bool) for key in sampling_keys):
+            raise ValueError('构思采样温度和 Top-p 是 Levare 专用的数值设置。')
+        overrides = {key: _float(payload, key, None) for key in sampling_keys if payload.get(key) is not None}
+        validate_sampling(overrides.get('intent_temperature'), overrides.get('intent_top_p'))
+        settings.update(overrides)
+        for key, value in overrides.items():
+            _arg(args, '--' + key.replace('_', '-'), value)
     if condition: _arg(args, "--condition", json.dumps(condition, ensure_ascii=False))
     settings.update(condition=condition, condition_policy=policy, radar_style_guidance=guidance)
     if guidance:args.append('--radar-style-guidance')

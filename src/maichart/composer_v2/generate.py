@@ -87,10 +87,12 @@ def parser():
         help='auto: layout on continuous models, event on window models; layout: compare configurations on shared timings; hybrid: shared beat with free cardinality (+ joint branch at 4); joint: compare timing and configuration; event: fast single-event trials')
     result.add_argument('--phrase-rank-policy', choices=('auto',*RANK_POLICIES), default='auto',
         help='auto: music_flow_v1 on continuous models and comfort_v1 on window models; music_flow_v1 compares selected attacks and relative accents; music_plan_v1 also compares predicted local motions')
-    result.add_argument('--intent-mode', choices=('auto', 'off'), default='auto',
-        help='Use the checkpoint’s learned phrase intent when available, or disable it for a comparison run')
+    result.add_argument('--intent-mode', choices=('auto', 'off', 'learned'), default='auto',
+        help='Use the original intent behavior, disable it, or enable trained Levare unlabelled phrase codes')
     result.add_argument('--intent-strength', type=float, default=1.,
         help='Scale checkpoint phrase-intent feedback between zero and one')
+    result.add_argument('--intent-temperature', type=float, help='Levare intent variation, independent of note sampling (0–2)')
+    result.add_argument('--intent-top-p', type=float, help='Levare eligible intent sampling mass (0 < p <= 1)')
     result.add_argument('--phrase-beats',type=float,default=GENERATION_DEFAULTS['phrase_beats'])
     result.add_argument('--phrase-commit-beats',type=float,default=GENERATION_DEFAULTS['phrase_commit_beats'])
     result.add_argument('--count', type=int, default=GENERATION_DEFAULTS['count'], help='Number of complete charts with independent consecutive seeds')
@@ -453,6 +455,15 @@ def generate(args, *, model_override=None, payload_override=None, audio_store_ov
         raise ValueError('生成时选择的模型族与检查点不同')
     if not inspected['can_generate']:
         raise ValueError(inspected['error'])
+    temperature, top_p = getattr(args, 'intent_temperature', None), getattr(args, 'intent_top_p', None)
+    if temperature is not None or top_p is not None:
+        from maichart.levare.phrase_codes import validate_sampling
+        validate_sampling(temperature, top_p)
+        if inspected['family'] != 'levare_v1':
+            raise ValueError('构思采样温度和 Top-p 仅适用于 Levare。')
+    if (getattr(args, 'intent_mode', 'auto') == 'learned'
+            and not inspected['generation_capabilities']['levare_phrase_codes']):
+        raise ValueError('此检查点尚未完成「学整段写法」和「听歌选写法」两步微调。')
     checkpoint_info=dict(path=str(Path(args.checkpoint).resolve()),optimizer_steps=inspected['optimizer_steps'],
         epoch=inspected['epoch'],inference_only=inspected['inference_only'],family=inspected['family'])
     if digest is not None:checkpoint_info['sha256']=digest

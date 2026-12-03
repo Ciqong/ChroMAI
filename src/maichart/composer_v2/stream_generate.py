@@ -954,11 +954,13 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
     from .intent_policy import POLICY as INTENT_POLICY
     intent_mode = getattr(args, 'intent_mode', 'auto')
     intent_strength = getattr(args, 'intent_strength', 1.)
+    intent_temperature = getattr(args, 'intent_temperature', None)
+    intent_top_p = getattr(args, 'intent_top_p', None)
     intent_seed = rng.initial_seed() ^ 0xA0761D6478BD642F
     checkpoint_intent = getattr(config, 'intent_policy', 'off')
     if levare:
         sampler_options['intent_options'] = dict(intent_mode=intent_mode, intent_seed=intent_seed,
-            intent_strength=intent_strength,
+            intent_strength=intent_strength, intent_temperature=intent_temperature, intent_top_p=intent_top_p,
             intent_song_keys=[audio.identity.get('audio_sha256') or ''])
     elif intent_mode == 'auto' and checkpoint_intent == INTENT_POLICY:
         # This mapping caches the first plan across all samplers in this run.
@@ -1504,6 +1506,8 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
             active_operations=active, operations=operations, music_beats=music_beats,
             feedback_inputs=['held_pad', 'hold_count', 'pending_slide', 'active_slide'],
             spatial_policy=dataset.spatial_policy)
+        if intent_temperature is not None or intent_top_p is not None:
+            report['phrase_intent'].update(temperature=intent_temperature, top_p=intent_top_p)
         if levare_plan is not None and 'section_profile' in levare_plan:
             from maichart.levare.sections import PROFILE
             ids = levare_plan['section_id'][0]
@@ -1514,6 +1518,21 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
             report['phrase_intent']['sections'] = [
                 dict(start_sec=a, end_sec=b, expected_per_sec=dict(zip(PROFILE, r, strict=True)))
                 for a,b,r in zip(times, times[1:]+[audio.duration_sec], rates, strict=True)]
+        if intent_mode == 'learned':
+            from maichart.levare.phrase_codes import FIRST_CODE
+            learned = []
+            proposals = levare_plan.get('free_phrases') if levare_plan is not None else None
+            if proposals is not None:
+                fields = ('code', 'seconds', 'beats', 'expires', 'strength')
+                active_slots = proposals['active'][0]
+                values = [proposals[key][0, active_slots].tolist() for key in fields]
+                values[0] = [code + FIRST_CODE for code in values[0]]
+                learned = sorted((dict(zip(fields, row, strict=True)) for row in zip(*values, strict=True)),
+                                 key=lambda operation: operation['seconds'])
+            report['phrase_intent'].update(learned_operations=learned,
+                active_operations=active + len(learned),
+                learned_status='off' if not enabled else 'selected' if learned else 'abstained',
+                status='off' if not enabled else 'selected' if active or learned else 'abstained')
     else:
         intent_plan = sampler_options.get('intent_options', {}).get('intent_plan')
         report['phrase_intent'] = dict(requested=intent_mode, policy=checkpoint_intent,
@@ -1597,5 +1616,5 @@ def _reference_report(policy,references,*,requested='auto',selection='model'):
 
 def _generation_settings(args,device):
     keys=('level','seed','temperature','top_p','action_temperature','action_top_p','onset_strength','reference_selection','reference_strength','recent_configuration_strength','intensity_curve','intensity_strength','intercept_tap_on_slide','tap_on_slide_threshold_ms','intercept_slide_head_tap','touch_reachability_policy','touch_cohold_radius','forward_feasibility','forward_tap_on_slide_ms','self_refine','candidates','phrase_search','phrase_rank_policy','phrase_beats','phrase_commit_beats','cpu_threads','device','cache_dir',
-        'window_retries','rollback_windows','exhaustion_policy','max_events','condition','radar_style_guidance','eos_suppression','recover_music_gaps','bpm','first','tempo_map','meter_map','tempo_detection','tempo_octave_policy','downbeat_alignment','record_candidate_probabilities','configuration_recovery','audio_device','inference_backend','intent_mode','intent_strength')
+        'window_retries','rollback_windows','exhaustion_policy','max_events','condition','radar_style_guidance','eos_suppression','recover_music_gaps','bpm','first','tempo_map','meter_map','tempo_detection','tempo_octave_policy','downbeat_alignment','record_candidate_probabilities','configuration_recovery','audio_device','inference_backend','intent_mode','intent_strength','intent_temperature','intent_top_p')
     return {**{key:getattr(args,key,None) for key in keys},'effective_device':str(device)}

@@ -5,7 +5,7 @@
   if (!$("batchGenerationPanel")) return;
   const storageKey = "chromai.generationQueue.v1";
   const fields = new Map();
-  const inherited = new Set(["action_temperature", "action_top_p", "onset_strength", "seed", "bpm", "first"]);
+  const inherited = new Set(["action_temperature", "action_top_p", "intent_temperature", "intent_top_p", "onset_strength", "seed", "bpm", "first"]);
   const integerFields = new Set(["seed", "count", "parallel", "difficulty", "cpu_threads", "window_retries", "rollback_windows", "max_events"]);
   const controls = {
     "目标与采样": {
@@ -16,6 +16,7 @@
       count:"v2GenerateCount", parallel:"v2GenerateParallel", candidates:"v2GenerateCandidates", phrase_search:"v2GeneratePhraseSearch",
       phrase_rank_policy:"v2GeneratePhraseRankPolicy", phrase_beats:"v2GeneratePhraseBeats", phrase_commit_beats:"v2GeneratePhraseCommitBeats",
       self_refine:"v2GenerateSelfRefine", levare_review:"v2GenerateLevareReview", configuration_recovery:"v2GenerateConfigurationRecovery", intent_mode:"v2GenerateIntentMode",
+      intent_temperature:"v2GenerateIntentTemperature", intent_top_p:"v2GenerateIntentTopP",
       reference_selection:"v2GenerateReferenceSelection", reference_strength:"v2GenerateReferenceStrength",
       recent_configuration_strength:"v2GenerateRecentConfigurationStrength", eos_suppression:"v2GenerateEosSuppression",
       recover_music_gaps:"v2GenerateRecoverMusicGaps",
@@ -57,8 +58,10 @@
   for (const [key,label] of [...radarKeys, ...styleKeys]) register("Radar / Style", "condition."+key, key, label);
 
   const legacyDraftFields = new Set(["phrase_beats", "phrase_commit_beats", "self_refine"]);
-  function appliesToFamily(key, family) {
-    return family === "levare_v1" ? !legacyDraftFields.has(key) : key !== "levare_review";
+  const levareOnly = new Set(["levare_review", "intent_temperature", "intent_top_p"]);
+  function appliesToFamily(key, family, value) {
+    return family === "levare_v1" ? !legacyDraftFields.has(key) :
+      !levareOnly.has(key) && !(key === "intent_mode" && value === "learned");
   }
   const defaults = {level:13.3, count:1, parallel:1, candidates:2, temperature:.9, action_temperature:.9, seed:null};
   const summaryKeys = ["level","count","candidates","temperature","action_temperature","seed"];
@@ -134,7 +137,7 @@
     const values = {}, source = {};
     function add(settings, owner) {
       for (const [key,value] of Object.entries(settings || {})) {
-        if (!appliesToFamily(key, state.modelFamily)) continue;
+        if (!appliesToFamily(key, state.modelFamily, value)) continue;
         values[key] = value;
         source[key] = owner;
       }
@@ -522,7 +525,10 @@
         return;
       }
       const input = fields.get(key)?.source;
-      if (!input || input.disabled || !appliesToFamily(key, currentGenerationFamily())) {skipped.push(fieldName(key));return;}
+      if (!input || input.disabled || !appliesToFamily(key, currentGenerationFamily(), value)
+          || (key==='intent_mode' && Array.from(input.options).some(item=>item.value===value && item.disabled))) {
+        skipped.push(fieldName(key));return;
+      }
       if (input.type==="checkbox") input.checked=value;
       else input.value=value ?? "";
     }

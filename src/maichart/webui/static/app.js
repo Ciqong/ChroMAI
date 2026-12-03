@@ -194,7 +194,16 @@ function composerV2GenerationPayload(options={}) {
   }
   const legacyWindow=element('#v2GeneratePhraseSearch')?.disabled;
   const intent=element('#v2GenerateIntentMode');
-  if(intent && !intent.disabled && intent.value==='off')payload.intent_mode='off';
+  if(intent && !intent.disabled && intent.value!=='auto')payload.intent_mode=intent.value;
+  if(currentGenerationFamily()==='levare_v1' && payload.intent_mode!=='off') {
+    for (const [key, selector, label, limits] of [
+      ['intent_temperature', '#v2GenerateIntentTemperature', '构思温度', {min:0,max:2}],
+      ['intent_top_p', '#v2GenerateIntentTopP', '构思 Top-p', {min:0,max:1,exclusiveMin:true}],
+    ]) {
+      const control=element(selector);
+      if(control && !control.disabled && control.value.trim())payload[key]=v2NumericValue(control.value,label,limits);
+    }
+  }
   const ranking=valueOrDefault('#v2GeneratePhraseRankPolicy','auto');
   if(legacyWindow || ranking!=='auto')payload.phrase_rank_policy=legacyWindow?'comfort_v1':ranking;
   if(payload.phrase_search==='auto')delete payload.phrase_search;
@@ -377,6 +386,9 @@ function requireV2ExhaustionSupport(status,payload) {
 function requireV2SplitSamplingSupport(status,payload) {
   if(payload.intent_mode==='off' && !status.training_capabilities?.composer_v2_phrase_intent)
     throw new Error('关闭编排构思的对照选项需要新版 WebUI 后台。');
+  if((payload.intent_mode==='learned' || payload.intent_temperature!=null || payload.intent_top_p!=null)
+      && !status.training_capabilities?.levare_phrase_codes)
+    throw new Error('加用新构思或调整构思温度、Top-p 需要新版 WebUI 后台。');
   if(payload.eos_suppression && !status.training_capabilities?.composer_v2_eos_suppression)
     throw new Error('请重启更新后的 WebUI，再启用提前结束抑制。');
   if(payload.recover_music_gaps && !status.training_capabilities?.composer_v2_music_gap_recovery)
@@ -1174,7 +1186,7 @@ function composerV2TrainingView(task) {
         : runtime.future_configuration_policy==='ordered_future_v1'
         ? `旧版配置预判 · 学习权重 ${show(n(runtime,'future_configuration_weight'))}`
         : runtime.future_configuration_policy==='off' ? '关闭' : '未记录'],
-      ['微调范围',({all:'全部参数',music_reading:'音乐读取连接',intent_only:'仅编排构思',levare_selection:'仅分段构思选择'})[runtime.finetune_scope ?? settings.finetune_scope]||'未记录'],
+      ['微调范围',({all:'全部参数',music_reading:'音乐读取连接',intent_only:'仅编排构思',levare_selection:'仅分段构思选择',levare_phrase_writer:'新构思 · 学整段写法',levare_phrase_selector:'新构思 · 听歌选写法'})[runtime.finetune_scope ?? settings.finetune_scope]||'未记录'],
       ['音频特征',runtime.audio_backend||'未记录']]],
     ['吞吐与计时（本次运行累计）',[
       ['token / 秒',show(n(metrics,'tokens_per_sec'),1)],['片段 / 秒',show(n(metrics,'samples_per_sec'),1)],
@@ -1943,6 +1955,7 @@ let restoredSettingNotice = "";
 // panel must never endanger a training configuration the user settled on.
 const GENERATION_PARAM_FIELDS = [
   "v2GenerateLevareReview", "v2GenerateConfigurationRecovery", "v2RadarStyleGuidance", "v2GenerateEosSuppression", "v2GenerateRecoverMusicGaps", "v2GenerateIntentMode",
+  "v2GenerateIntentTemperature", "v2GenerateIntentTopP",
   "v2EvalManifest", "v2EvalLimitCharts", "v2EvalMaxBatches", "v2EvalTimingRollouts", "v2EvalCpuThreads", "v2EvalWindowSampling", "v2EvalCheckTrainingOverlap", "v2EvalWritingProbe", "v2EvalBatchManifest", "v2AuditInput",
   "v2GenerateRecordCandidateProbabilities", "v2GenerateTemperature", "v2GenerateTopP", "v2GenerateActionTemperature", "v2GenerateActionTopP", "v2GenerateOnsetStrength", "v2GenerateReferenceStrength", "v2GenerateRecentConfigurationStrength", "v2GenerateInterceptTapOnSlide", "v2GenerateTapOnSlideThresholdMs", "v2GenerateInterceptSlideHeadTap", "v2GenerateForwardFeasibility", "v2GenerateForwardTapOnSlideMs", "v2GenerateTouchReachabilityPolicy", "v2GenerateTouchCoholdRadius", "v2GenerateSelfRefine", "v2GenerateCandidates", "v2GenerateCount", "v2GenerateParallel", "v2GenerateWindowRetries", "v2GenerateDevice", "v2GenerateMaxEvents", "v2GenerateRollbackWindows", "v2GenerateExhaustionPolicy", "v2GenerateCpuThreads", "v2GenerateAutoFirst", "v2GenerateTempoDetection", "v2GeneratePhraseSearch", "v2GeneratePhraseBeats", "v2GeneratePhraseCommitBeats", "v2GeneratePhraseRankPolicy", "v2GenerateTempoOctavePolicy", "v2GenerateDownbeatAlignment",
   "tempoMode", "division",                                  // 节拍与时间轴
@@ -3056,12 +3069,23 @@ function updateFamilyFields() {
   const intentField=element('[data-v2-phrase-intent]');
   if(intentField) {
     intentField.hidden=!v2Generation;
-    intentField.querySelector('select').disabled=!intentEnabled;
+    const select=intentField.querySelector('select');
+    select.disabled=!intentEnabled;
+    const learned=select.querySelector('[value="learned"]');
+    learned.hidden=!levare;
+    learned.disabled=!levare || (checked && !generationInspection.data?.generation_capabilities?.levare_phrase_codes);
+    if(learned.disabled && select.value==='learned')select.value='auto';
     element('#v2GenerateIntentHelp').textContent=levare
-      ? 'Levare 通常按全曲构思写谱。关闭用于对照。'
+      ? (learned.disabled
+        ? '当前检查点支持原有构思。完成「学整段写法」和「听歌选写法」两步微调后，就能选「加用新构思」。'
+        : '「原有构思」会按音乐挑写法。「加用新构思」还会考虑从人写谱面里学到的整段写法，挑到合适的才会用。')
       : checked && !intentEnabled
       ? '此检查点未启用编排构思学习。'
-      : '每张谱面从音乐与目标难度选一次构思，写谱过程中沿用。';
+      : '生成时沿用检查点已有的构思能力，按音乐和目标难度选择写法。';
+  }
+  for(const field of document.querySelectorAll('[data-v2-intent-sampling]')) {
+    field.hidden=!v2Generation || !levare;
+    field.querySelector('input').disabled=!intentEnabled || !levare;
   }
   updateV2BatchControls();
   const phraseHelp=element('#v2PhraseSearchHelp');
@@ -4547,11 +4571,14 @@ function updateTrainingControls() {
   const scope=element('#v2TrainFinetuneScope');
   if (scope) {
     scope.disabled = currentTrainingMode() !== 'finetune';
-    const selectorOnly = scope.querySelector('option[value="levare_selection"]');
-    if (selectorOnly) {
-      selectorOnly.hidden = currentModelFamily() !== 'levare_v1';
-      if (selectorOnly.hidden && scope.value === 'levare_selection') scope.value = 'auto';
+    for(const option of scope.querySelectorAll('option[value^="levare_"]')) {
+      option.hidden=currentModelFamily()!=='levare_v1';
+      if(option.hidden && scope.value===option.value)scope.value='auto';
     }
+    const learnedHelp=element('#v2TrainFinetuneHelp');
+    if(learnedHelp)learnedHelp.textContent=currentModelFamily()==='levare_v1'
+      ? '先用人写的谱训练「学整段写法」。再用保存的检查点训练「听歌选写法」，教模型判断每段音乐适合怎么写。'
+      : '首次在已有模型启用编排构思时，自动只训练构思模块，沿用检查点已有的音乐、写法和音频设置。';
     const intentOnly = scope.querySelector('option[value="intent_only"]');
     if (intentOnly) {
       intentOnly.disabled = currentModelFamily() === "levare_v1";
@@ -5009,11 +5036,15 @@ function composerGenerationSummary(task) {
     const reviewSummary = report.levare_review?.status === "disabled"
       ? "草稿复核关闭；"
       : Number.isInteger(acceptedTransactions) ? `草稿复核接受 ${acceptedTransactions} 次修改；` : "";
-    const intentSummary = Number.isInteger(activeOperations) && intent.status !== "off"
+    const learnedSummary = intent?.requested === 'learned' ? ({
+      selected:'本次选到了新构思。',
+      abstained:'本次没选到合适的新构思，沿用原有构思。',
+    })[intent.learned_status] : undefined;
+    const intentSummary = learnedSummary ?? (Number.isInteger(activeOperations) && intent.status !== "off"
       ? `本次启用 ${activeOperations} 项编排构思；`
       : ({selected:intent?.max_logit_shift>0?'构思已引导局部试写；':'已选编排构思；',
       abstained:'构思未通过适用性判断；'})[intent?.status]
-      ?? (intent?.requested==='off'?'已关闭编排构思；':'');
+      ?? (intent?.requested==='off'?'已关闭编排构思；':''));
     return `${label}；实际 seed ${report.seed??settings.seed??"未记录"}；${settingsSummary}${rankSummary}${intentSummary}${reviewSummary}候选数 ${report.candidates??settings.candidates??"未记录"}；${scope}冲突恢复预算 ${report.recovery_budget??report.rollback_windows??settings.rollback_windows??2} 次；全曲实际撤回 ${report.rollbacks_count??report.rollbacks?.length??0} 次，Hold时值修复 ${report.duration_repairs_count??report.duration_repairs?.length??0} 次；放行冲突事件 ${report.accepted_with_conflicts_count??0} 个；详见 .composer_v2.json 和冲突报告，仍需试听与游玩检查。`;
   }
   if (task.kind !== "composer_generate") return null;
@@ -7117,6 +7148,8 @@ async function submitTrain(options = {}) {
     if(options.autoPreprocess)throw new Error("Composer v2 请先准备训练 manifest");
     const backend=await api("/api/status");
     if (payload.model_family === "levare_v1" && !backend.training_capabilities?.levare_v1_training) throw new Error("当前后台不支持 Levare v1 训练。");
+    if(payload.finetune_scope?.startsWith('levare_phrase_') && !backend.training_capabilities?.levare_phrase_codes)
+      throw new Error('微调新构思需要新版 WebUI 后台。');
     assertV2AutoQualitySources(payload,backend.training_capabilities);
     if((payload.intent_policy ?? 'auto')!=='auto' && !backend.training_capabilities?.composer_v2_phrase_intent)
       throw new Error('显式选择编排构思学习需要新版 WebUI 后台。');

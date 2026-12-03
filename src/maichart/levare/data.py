@@ -404,8 +404,9 @@ class LevareDataset(StreamDataset):
         commit = min(stop, Fraction(str(float(grid[first]))))
         return stop, commit
 
-    def __init__(self, *args, preference_file=None, landmark_actions=False, **kwargs):
+    def __init__(self, *args, preference_file=None, landmark_actions=False, free_phrase_targets=False, **kwargs):
         self.landmark_actions = landmark_actions
+        self.free_phrase_targets = free_phrase_targets
         for policy in ('intent_policy', 'timing_recovery_policy', 'musical_context_policy'):
             kwargs[policy] = 'off'
         kwargs['reference_augmentation'] = False
@@ -415,6 +416,7 @@ class LevareDataset(StreamDataset):
             if song_index not in self._plan_owners:
                 self._plan_owners[song_index] = row
         self._teacher_cache = OrderedDict()
+        self._free_phrase_cache = OrderedDict()
         self._preferences = {}
         self._preference_writer_sources = {}
         self._preference_writer_cache = OrderedDict()
@@ -549,11 +551,85 @@ class LevareDataset(StreamDataset):
         times = song.clock.at_floats(clocks)
         output['levare_token_seconds'] = torch.from_numpy(times.astype(np.float32))
 
+    def phrase_targets(self, song_index, evidence=None):
+        from .cache import read_or_build
+        from .phrase_codes import FEATURES, TARGET_VERSION, boundaries
+
+        if song_index not in self._free_phrase_cache:
+            song = self.songs[song_index]
+            evidence = self.stream_music(song) if evidence is None else evidence
+            identity = (EVIDENCE_VERSION, song.chart_sha256, song.difficulty, song.audio.identity,
+                        song.quality, song.learning_role) if song.chart_sha256 else None
+
+            def valid(data):
+                spans, anchors = data['spans'], data['anchors']
+                return (anchors.ndim == 1 and spans.shape == (len(anchors), 2)
+                        and data['features'].shape == (len(anchors), FEATURES)
+                        and data['ends'].shape == anchors.shape
+                        and np.isfinite(data['features']).all() and np.isfinite(data['ends']).all()
+                        and np.issubdtype(spans.dtype, np.integer)
+                        and np.issubdtype(anchors.dtype, np.integer)
+                        and ((spans >= 0) & (spans <= len(song.points))).all()
+                        and ((anchors >= 0) & (anchors < len(evidence['levare_music_seconds']))).all())
+
+            self._free_phrase_cache[song_index] = read_or_build(
+                self.cache_dir, TARGET_VERSION, identity,
+                lambda: boundaries(song, evidence, lambda seconds: _quality_curve(song, seconds)), valid)
+        self._free_phrase_cache.move_to_end(song_index)
+        if len(self._free_phrase_cache) > 32:
+            self._free_phrase_cache.popitem(last=False)
+        return self._free_phrase_cache[song_index]
+
+    def phrase_codebook_examples(self):
+        from .phrase_codes import FEATURES
+        # Uniform chart coverage avoids spending the whole initialization
+        # budget on a few unusually long or dense charts.
+        indices = np.linspace(0, len(self.songs) - 1, min(256, len(self.songs)), dtype=int)
+        samples = []
+        for index in indices:
+            features = self.phrase_targets(int(index))['features']
+            if len(features):
+                sample = np.linspace(0, len(features) - 1, min(32, len(features)), dtype=int)
+                samples.append(features[sample])
+        return np.concatenate(samples, axis=0) if samples else np.empty((0, FEATURES), np.float32)
+
+    def add_phrase_target(self, output, song_index, begin, end):
+        from .phrase_codes import FEATURES
+
+        values = self.phrase_targets(song_index, output)
+        output['levare_free_phrase_features'] = torch.zeros(1, FEATURES)
+        output['levare_free_phrase_span'] = torch.zeros(1, 3)
+        output['levare_free_phrase_positions'] = torch.zeros(1, 2, dtype=torch.long)
+        spans = values['spans']
+        if not len(spans):
+            return
+        overlap = np.minimum(end, spans[:, 1]) - np.maximum(begin, spans[:, 0])
+        row = int(overlap.argmax())
+        if overlap[row] < 4:
+            return
+        song = self.songs[song_index]
+        anchor = int(values['anchors'][row])
+        seconds = output['levare_music_seconds'].numpy()
+        section = output['levare_music_section'].numpy()
+        others = np.flatnonzero((section == section[anchor]) & (abs(seconds - seconds[anchor]) >= .6)
+                                & ~np.isin(np.arange(len(seconds)), values['anchors']))
+        negative = int(others[np.argmin(abs(seconds[others] - seconds[anchor]))]) if len(others) else anchor
+        tail = float(values['ends'][row])
+        tail_beat = _beats_at_seconds(song.clock, np.asarray([tail]))[0]
+        output['levare_free_phrase_features'][0] = torch.from_numpy(values['features'][row])
+        output['levare_free_phrase_span'][0] = torch.tensor(
+            [float(output['levare_music_beats'][anchor]), tail_beat, tail - seconds[anchor]])
+        output['levare_free_phrase_positions'][0] = torch.tensor([anchor, negative])
+
     def __getitem__(self, index):
         output = super().__getitem__(index)
         output['levare_edit_example'] = (index + self.training_epoch) % 8 == 0
         output['levare_draft_token_ids'] = self.codec.tgt_id, self.codec.at_id
-        song_index, _ = self.windows[index]
+        song_index, begin = self.windows[index]
+        if self.free_phrase_targets:
+            self.add_phrase_target(output, song_index, begin, self.ranges[index])
+            output['levare_phrase_foil'] = (index + self.training_epoch) % 2 == 0
+            return output
         if song_index not in self._teacher_cache:
             from .cache import read_or_build
             song = self.songs[song_index]
@@ -607,6 +683,8 @@ class LevareDataset(StreamDataset):
 
 
 def collate_evidence(items, output):
+    if 'levare_phrase_foil' in items[0]:
+        output['levare_phrase_foil'] = items[0]['levare_phrase_foil']
     if 'levare_draft_token_ids' in items[0]:
         # Count on the final CPU batch, after any prefix replacement, to avoid
         # making the GPU finish the whole writer before starting the review.

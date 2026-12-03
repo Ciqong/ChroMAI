@@ -1,5 +1,7 @@
 """Versioned, opt-in contract for cross-phrase arrangement learning."""
 
+from maichart.levare.family import PHRASE_SCOPES
+
 POLICY = 'phrase_intent_v1'
 CHOICES = ('auto', 'off', POLICY)
 METRICS = ('intent_loss', 'intent_teacher_coverage', 'intent_teacher_route_coverage',
@@ -24,7 +26,7 @@ def resolve(requested, *, saved, resume, sequence):
 
 def fixed_backbone_options(requested, *, saved, scope, resume):
     """Keep the pretrained modules and audio inputs of an intent-only finetune."""
-    if scope != 'intent_only' or resume:
+    if scope not in ('intent_only', *PHRASE_SCOPES) or resume:
         return {}
 
     from .conditions import policy_from_config
@@ -42,6 +44,8 @@ def fixed_backbone_options(requested, *, saved, scope, resume):
         ('audio_layers', saved.get('audio_layers', 2), '音频编码层数'),
         ('local_audio_block_beats', saved.get('local_audio_block_beats', 1), '局部音频编码'),
     )
+    if scope in PHRASE_SCOPES:
+        options += (('hand_plan_policy', saved.get('hand_plan_policy', 'off'), '下一组动作预判'),)
     for key, previous, label in options:
         choice = requested.get(key)
         if choice in (None, 'auto'):

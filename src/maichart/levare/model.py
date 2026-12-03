@@ -11,6 +11,8 @@ from .data import ACTION_ROLES, LIFT, MUSIC_DIM, RELATION_DIM, MAX_CHANGES, audi
 from .training_gru import TrainingGRU
 from .selection import ActionSelector, choose_actions
 from .sections import anchor_profile, section_event_density
+from .family import PHRASE_SELECTOR, PHRASE_WRITER
+from .phrase_codes import CODE_COUNT, PhraseCodes, nucleus
 
 
 def _gather(values, indices):
@@ -64,6 +66,15 @@ class Levare(ComposerV2):
         self.levare_edit_read = nn.Linear(width, width, bias=False)
         self.levare_edit_query = nn.Linear(width, width)
         self.levare_mask_note = nn.Parameter(torch.zeros(width))
+        if config.levare_phrase_codes:
+            self.levare_phrase = PhraseCodes(width)
+            self.register_buffer('levare_phrase_components', torch.tensor([
+                i for i, value in enumerate(codec.tokens)
+                if value.startswith(('N:', 'S:')) or i == codec.event_end_id], dtype=torch.long), persistent=False)
+            self.register_buffer('levare_phrase_choices', torch.tensor([
+                1. if value.startswith(('N:', 'S:')) else .55 if value.startswith('P:')
+                else .35 if i == codec.event_end_id else 0. for i, value in enumerate(codec.tokens)]), persistent=False)
+        self.levare_phrase_scope = None
         self._levare_cache = {}
 
     def _clear_inference_caches(self):
@@ -148,10 +159,13 @@ class Levare(ComposerV2):
         ops = self.levare_operations(states).reshape(*states.shape[:2], 4, 4)
         scores = self.levare_code_scores(states).float()
         clean_scores = scores
-        if seed is not None:
+        temperature = batch.get('intent_temperature')
+        top_p = batch.get('intent_top_p')
+        if seed is not None and temperature != 0.:
             generator = torch.Generator(device=scores.device).manual_seed(seed)
             uniform = torch.rand(scores.shape, device=scores.device, generator=generator)
-            scores = scores - .4 * (-uniform.clamp_min(1.e-6).log()).clamp_min(1.e-6).log()
+            scale = .4 if temperature is None else .4 * temperature
+            scores = scores - scale * (-uniform.clamp_min(1.e-6).log()).clamp_min(1.e-6).log()
         row = torch.arange(len(mask), device=mask.device)[:, None]
         evidence = None
         if self.config.levare_action_selection:
@@ -170,9 +184,17 @@ class Levare(ComposerV2):
                 draw = torch.rand_like(evidence).clamp(1e-6, 1.-1e-6)
                 preferences = -.4 * (-draw.log()).log()
             proposed = evidence
+            if top_p is not None and top_p < 1.:
+                # Unrelated roles can still propose independent actions on the
+                # same beat. Preserve the release evidence for duration prediction.
+                logits = evidence.clamp_min(1.e-8).log() / max(temperature or 1., 1.e-6)
+                for subject_id in range(4):
+                    options = (self.levare_action_roles[:, 0] == subject_id) & (self.levare_action_roles[:, 1] != 2)
+                    keep = nucleus(logits, (evidence > 0) & options, top_p)
+                    proposed = proposed.masked_fill(options & ~keep, 0.)
             if preferences is not None:
                 style = _gather(preferences, batch['levare_music_section']).clamp(-2., 2.)
-                proposed = torch.where(evidence > 0., evidence * style.exp(), evidence)
+                proposed = torch.where(proposed > 0., proposed * style.exp(), proposed)
             importance, index, subject, operation, slot_scores = choose_actions(
                 proposed, clean_scores, ops, mask, self.levare_action_roles)
             role_context = self.levare_object(subject) + self.levare_operation(operation)
@@ -192,6 +214,9 @@ class Levare(ComposerV2):
                           (operation[..., None] == self.levare_action_roles[:, 1]))
             forbidden = F.pad(~applicable, (1, slot_scores.size(-1) - 1 - len(ACTION_ROLES)))
             slot_scores = slot_scores.masked_fill(forbidden, -1.e4)
+        if evidence is None and top_p is not None and top_p < 1.:
+            logits = _gather(clean_scores, index) / max(temperature or 1., 1.e-6)
+            slot_scores = slot_scores.masked_fill(~nucleus(logits, slot_scores > -1.e3, top_p), -1.e4)
         slot_codes = slot_scores.argmax(-1)
         choice = self.levare_codes(slot_codes)
         soft = slot_scores.softmax(-1).to(choice.dtype) @ self.levare_codes.weight
@@ -278,7 +303,41 @@ class Levare(ComposerV2):
             # Keep the full-landmark diagnostic available to previous probes.
             leading = self.levare_codes(scores.argmax(-1))
             plan['relation'] = self.levare_relation(leading if self.config.levare_action_grounding else leading + states)
+        if self.config.levare_phrase_codes:
+            if self.levare_phrase_scope == PHRASE_SELECTOR:
+                plan['phrase_acoustics'] = states
+            if batch.get('intent_mode') == 'learned' and batch.get('intent_strength', 1.) > 0.:
+                scores = self.levare_phrase.audio_scores(states, vectors, mask)
+                proposals = self.levare_phrase.proposals(scores, batch, seed, temperature, top_p)
+                self._merge_free_phrases(plan, proposals)
         return plan
+
+    def _merge_free_phrases(self, plan, proposals):
+        if not bool(proposals['active'].any()):
+            return
+        named = plan['strength'].masked_fill(~plan['active'], -1.)
+        free = proposals['strength'].masked_fill(~proposals['active'], -1.)
+        strength = torch.cat((named, free), dim=1)
+        retained = strength.topk(min(MAX_CHANGES, strength.size(1)), dim=1).indices
+        keep = torch.zeros_like(strength, dtype=torch.bool).scatter_(1, retained, True)
+        plan['active'] = plan['active'] & keep[:, :named.size(1)]
+        proposals['active'] = proposals['active'] & keep[:, named.size(1):]
+        ranks = free.masked_fill(~proposals['active'], -1.)
+        n = min(MAX_CHANGES, ranks.size(1))
+        positions = ranks.topk(n, dim=1).indices
+        plan['free_phrases'] = self.prepare_free_phrases({
+            key: value.gather(1, positions) for key, value in proposals.items()})
+
+    def prepare_free_phrases(self, proposals):
+        components = self.embedding.weight.index_select(0, self.levare_phrase_components)
+        return self.levare_phrase.prepare_read(proposals, F.normalize(components.float(), dim=-1))
+
+    def free_phrase_component_bias(self, beats, batch, cache):
+        free = cache['levare_plan'].get('free_phrases')
+        strength = float(batch.get('intent_strength', 1.))
+        if free is None or strength <= 0 or batch.get('intent_mode') == 'off':
+            return None
+        return .75 * strength * self.levare_phrase.read(beats, free, 'components')
 
     def encode_audio(self, batch):
         cache = super().encode_audio(batch)
@@ -289,7 +348,9 @@ class Levare(ComposerV2):
         if 'curve_section_override' in batch and batch.get('curve_edit_key') is None:
             reusable = False
         key = None if not reusable else (keys[0], seed, tuple(batch['condition'][0].tolist()),
-               tuple(batch['condition_known'][0].tolist()) if 'condition_known' in batch else ())
+               tuple(batch['condition_known'][0].tolist()) if 'condition_known' in batch else (),
+               batch.get('intent_mode'), batch.get('intent_temperature'), batch.get('intent_top_p'),
+               batch.get('intent_strength', 1.) > 0.)
         if reusable and 'curve_section_override' in batch:
             key += (batch['curve_edit_key'], batch.get('intensity_strength', 1.))
         if reusable and key in self._levare_cache:
@@ -394,6 +455,9 @@ class Levare(ComposerV2):
             update = self.levare_feedback(torch.cat((intention, facts), -1)).sigmoid()
             revised = intention + facts.amax(-1, keepdim=True) * update * (alternate - intention)
             x = x + .4 * float(batch.get('intent_strength', 1.)) * self.levare_write(revised).tanh()
+            if 'free_phrases' in plan:
+                delta = self.levare_phrase.read(beats, plan['free_phrases'], 'writing')
+                x = x + .35 * float(batch.get('intent_strength', 1.)) * delta
         if batch.get('levare_review') is not None:
             x = x + self._read_edit(x, beats, batch['levare_review'])
         return x
@@ -668,7 +732,98 @@ class Levare(ComposerV2):
             losses.append(loss * min(1., pair['weight']))
         return torch.stack(losses).mean()
 
+    def _phrase_training(self, batch, cache):
+        scope = self.levare_phrase_scope
+        training = self.training
+        self.eval()
+        try:
+            with torch.no_grad():
+                if cache is None:
+                    cache = self.encode_audio(batch)
+                cache = dict(cache, writer_audio_kv={
+                    layer: (layer.local_attention.memory(cache['local']),
+                            layer.song_attention.memory(cache['song']) if layer.song_attention is not None else None)
+                    for layer in self.decoder})
+            return self._phrase_training_pair(batch, cache, scope, training)
+        finally:
+            self.train(training)
+
+    def _phrase_training_pair(self, batch, cache, scope, training):
+        phrase = self.levare_phrase
+        plan = cache['levare_plan']
+        code, distances = phrase.assignments(batch['levare_free_phrase_features'][:, 0])
+        start, end, seconds = batch['levare_free_phrase_span'].unbind(-1)
+        active = end > start
+        proposal = dict(code=code[:, None], beats=start, expires=end, strength=torch.ones_like(start), active=active)
+
+        def draft(ideas):
+            planned = plan if ideas is None else {**plan, 'free_phrases': self.prepare_free_phrases(ideas)}
+            return self.decode(batch, dict(cache, levare_plan=planned), incremental=False)
+
+        labels = batch['labels']
+        weights = batch['token_weights'] * labels.ne(-100)
+        weights = weights * self.levare_phrase_choices[labels.clamp_min(0)]
+        stamps = batch['token_beats']
+        weights = weights * ((stamps >= start) & (stamps < end))
+        mass = weights.sum(1)
+        if 'loss_positions' in batch:
+            positions = batch['loss_positions']
+            weighted = weights.flatten().index_select(0, positions)
+            selected = labels.flatten().index_select(0, positions)
+            rows = positions // labels.size(1)
+
+            def nll(logits):
+                loss = F.cross_entropy(logits.float(), selected, ignore_index=-100, reduction='none')
+                return mass.new_zeros(len(mass)).scatter_add(0, rows, loss * weighted) / mass.clamp_min(1.)
+        else:
+            def nll(logits):
+                loss = F.cross_entropy(logits.float().transpose(1, 2), labels, ignore_index=-100, reduction='none')
+                return (loss * weights).sum(1) / mass.clamp_min(1.)
+
+        observed = (mass > 0).float() * batch.get('sample_weight', torch.ones_like(mass))
+
+        def mean(values):
+            return (values * observed).sum() / observed.sum().clamp_min(1.)
+
+        foil = scope == PHRASE_WRITER and training and batch.get('levare_phrase_foil', False)
+        with torch.no_grad():
+            alternate = None
+            if foil:
+                other = distances.masked_fill(F.one_hot(code, CODE_COUNT).bool() | ~phrase.available, float('inf'))
+                alternate = dict(proposal, code=other.argmin(-1)[:, None],
+                                 active=active & other.isfinite().any(-1, keepdim=True))
+            baseline = draft(alternate)
+            control = nll(baseline)
+        if scope == PHRASE_WRITER:
+            logits = draft(proposal)
+            target = nll(logits)
+            loss = mean(target + .25 * F.softplus((target - control + .08) * 8.) / 8.)
+            objective = 'levare_free_writer_loss'
+        else:
+            with torch.no_grad():
+                target = nll(draft(proposal))
+                gain = (control - target).clamp(0., .12) / .12
+            logits = baseline
+            scores = phrase.audio_scores(plan['phrase_acoustics'], plan['vectors'], plan['mask'])
+            at, nearby = batch['levare_free_phrase_positions'].squeeze(1).unbind(1)
+            positive, nearby_scores = _gather(scores, torch.stack((at, nearby), dim=1)).unbind(1)
+            choices = positive[:, :CODE_COUNT].masked_fill(~phrase.available, -1.e4)
+            select = F.cross_entropy(choices, code, reduction='none')
+            gate = F.binary_cross_entropy_with_logits(positive[:, CODE_COUNT], gain, reduction='none')
+            nearby_gate = nearby_scores[:, CODE_COUNT]
+            contrast = (F.softplus(nearby_gate - positive[:, CODE_COUNT] + .5) +
+                        .5 * F.softplus(nearby_gate)) * (at != nearby)
+            duration = F.smooth_l1_loss(positive[:, CODE_COUNT + 1], seconds[:, 0].log1p(), reduction='none')
+            loss = mean(gate + gain * (select + .5 * contrast + .25 * duration))
+            objective = 'levare_free_selector_loss'
+        return dict(logits=logits, **{objective: loss}, levare_free_phrase_gain=mean(control - target),
+                    levare_free_phrase_mass=observed.sum() if scope == PHRASE_WRITER else (observed * gain).sum(),
+                    levare_free_phrase_observed=observed.sum(),
+                    **({'curve_rates': cache['curve_rates']} if 'curve_rates' in cache else {}))
+
     def forward(self, batch, *, audio_cache=None):
+        if self.levare_phrase_scope is not None:
+            return self._phrase_training(batch, audio_cache)
         cache = self.encode_audio(batch) if audio_cache is None else audio_cache
         edit_rows = batch.get('levare_edit_example', ())
         rereads = (edit_rows and edit_rows[0]) or (self.config.levare_action_grounding
@@ -764,6 +919,18 @@ class Levare(ComposerV2):
         return result
 
     def loss(self, output, batch):
+        if self.levare_phrase_scope is not None:
+            key = ('levare_free_writer_loss' if self.levare_phrase_scope == PHRASE_WRITER
+                   else 'levare_free_selector_loss')
+            with torch.no_grad():
+                # The main token metrics still describe the sampled author data.
+                ordinary = {name: output[name] for name in ('logits', 'curve_rates') if name in output}
+                ordinary_batch = {name: value for name, value in batch.items() if name != 'gesture_positions'}
+                _, metrics = super().loss(ordinary, ordinary_batch)
+            return output[key], dict(metrics, loss=output[key].detach(), **{key: output[key].detach()},
+                                     levare_free_phrase_gain=output['levare_free_phrase_gain'].detach(),
+                                     levare_free_phrase_mass=output['levare_free_phrase_mass'].detach(),
+                                     levare_free_phrase_observed=output['levare_free_phrase_observed'].detach())
         total, metrics = super().loss(output, batch)
         for name, strength in (('levare_audio_loss', .04), ('levare_plan_loss', .12), ('levare_writer_pair_loss', .06),
                                ('levare_selection_loss', .15),

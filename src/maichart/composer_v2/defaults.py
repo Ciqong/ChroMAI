@@ -5,6 +5,8 @@ Checkpoint configuration remains authoritative for loading and exact resume.
 
 import math
 
+from maichart.levare.family import PHRASE_SCOPES
+
 PROFILE = 'composer_v2_phrase_music_20261109'
 DEFAULT_TEMPO_DETECTION = 'auto_local'
 TEMPO_DETECTION_CHOICES = (DEFAULT_TEMPO_DETECTION, 'auto', 'constant', 'legacy')
@@ -35,7 +37,7 @@ FUTURE_CONFIGURATION_CHOICES = ('auto', 'off', 'ordered_future_v1', 'audio_writi
                                 *GRID_WRITING_POLICIES, FUTURE_CONFIGURATION_POLICY)
 FUTURE_CONFIGURATION_WEIGHT = .05
 FUTURE_CONFIGURATION_TRAIN_VIEW_FRACTION = .25
-FINETUNE_SCOPE_CHOICES = ('auto', 'all', 'music_reading', 'intent_only', 'levare_selection')
+FINETUNE_SCOPE_CHOICES = ('auto', 'all', 'music_reading', 'intent_only', 'levare_selection', *PHRASE_SCOPES)
 
 
 def configuration_view_fraction(policy):
@@ -121,7 +123,7 @@ def resolve_finetune_scope(requested, parent_contract, *, resume, initialized,
         scope = 'intent_only'
     if scope not in FINETUNE_SCOPE_CHOICES[1:]:
         raise ValueError('Unknown saved fine-tuning scope')
-    if scope == 'levare_selection' and (family != 'levare_v1' or not (initialized or resume)):
+    if scope in ('levare_selection', *PHRASE_SCOPES) and (family != 'levare_v1' or not (initialized or resume)):
         raise ValueError('仅训练构思选择需要从 Levare 检查点微调或续训')
     if resume and scope != saved:
         raise ValueError('Changing fine-tuning scope requires --init-checkpoint in a new directory')
