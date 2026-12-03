@@ -17,7 +17,17 @@ def phase_values(codec):
     return np.array([float(codec.phases[i]) for i in sorted(codec.phases)], dtype=np.float64)
 
 
-def audio_tiles(song, anchors, phases):
+def phase_beats(anchors, phases, opening_onset=None):
+    beats = anchors[:, None] + phases[None, :]
+    if opening_onset is not None:
+        nominal, audible = opening_onset
+        rows = anchors == float(nominal)
+        beats[np.ix_(rows, phases == 0)] = float(audible)
+        beats[np.ix_(rows, phases == float(audible - nominal))] = float(nominal)
+    return beats
+
+
+def audio_tiles(song, anchors, phases, *, opening_onset=None):
     """Only music/clock/codec enter this function; no target or history notes."""
     from .audio import _interpolate
     anchors = np.asarray(anchors, dtype=np.float64)
@@ -31,7 +41,7 @@ def audio_tiles(song, anchors, phases):
     frames = _interpolate(song.audio.mel, song.audio.mel_times_sec, unique / 100.)
     frames = frames[inverse].reshape(*grid.shape, 98)
     valid &= (grid >= 0) & (grid / 100. <= song.audio.duration_sec)
-    positions = (song.clock.at_floats(anchors[:, None] + phases[None, :]) * 100 - first[:, None])
+    positions = song.clock.at_floats(phase_beats(anchors, phases, opening_onset)) * 100 - first[:, None]
     return dict(onset_audio=torch.as_tensor(frames, dtype=torch.float32),
                 onset_mask=torch.as_tensor(valid),
                 onset_positions=torch.as_tensor(positions, dtype=torch.float32))

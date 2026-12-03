@@ -670,7 +670,7 @@ class ForwardFeasibilityGuard:
             filtered = tuple(
                 tid
                 for tid in allowed
-                if tid in self.codec.phases and self.is_beat_open(Fraction(whole) + self.codec.phases[tid])
+                if tid in self.codec.phases and self.is_beat_open(self.codec.beat_at_phase(whole, tid))
             )
             return filtered
 

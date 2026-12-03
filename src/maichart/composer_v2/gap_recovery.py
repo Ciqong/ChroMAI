@@ -49,12 +49,10 @@ class MusicGapRecovery:
         return self.clock.beats[i] + Fraction(str((second - self.clock.seconds[i]) * self.clock.bpms[i] / 60.))
 
     def window(self, after, proposed, end, occupied_until):
-        if after < 0:  # The song may have an intentional intro.
-            return None
-        onset = self.clock.at(after)
+        onset = max(0., self.clock.at(after)) if after >= 0 else 0.
         covered = max(onset, occupied_until)
         stop = min(self.duration, self.clock.at(proposed if proposed is not None else end))
-        span = min(4., max(2.25, 8 * 60. / self.clock.bpm(after)))
+        span = min(4., max(2.25, 8 * 60. / self.clock.bpm(max(0, after))))
         if stop - covered <= span:
             return None
         for i in range(bisect_right(self.ends, covered), len(self.runs)):
@@ -73,7 +71,8 @@ class MusicGapRecovery:
                 break
             if deadline <= right and deadline < self.duration - 2.:
                 # Following a quiet bridge or a long Hold, resample where the
-                # music resumes. Leave an uninterrupted opening interval free.
+                # music resumes. Apply the same activity and density checks
+                # before the first event, where there is no previous onset.
                 lower = max(after, self._beat(start) - Fraction(1, 192)) if start > onset + .5 else after
                 return lower, min(end, self._beat(deadline))
         return None
@@ -81,6 +80,7 @@ class MusicGapRecovery:
     def record(self, after, proposed, bounds, end):
         stop = min(self.duration, self.clock.at(proposed if proposed is not None else end))
         self.corrections.append(dict(after=str(after), proposed=str(proposed) if proposed is not None else 'EOS',
-            after_sec=round(self.clock.at(after),3), proposed_sec=round(stop,3),
+            after_sec=round(max(0., self.clock.at(after)),3) if after >= 0 else 0., proposed_sec=round(stop,3),
             retry_after=str(bounds[0]), retry_before=str(bounds[1]),
-            retry_after_sec=round(self.clock.at(bounds[0]),3), retry_before_sec=round(self.clock.at(bounds[1]),3)))
+            retry_after_sec=round(max(0., self.clock.at(bounds[0])),3) if bounds[0] >= 0 else 0.,
+            retry_before_sec=round(self.clock.at(bounds[1]),3)))

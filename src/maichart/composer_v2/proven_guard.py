@@ -71,7 +71,7 @@ class ProvenTokenGuard:
                 seconds_at_beat(whole+1,self.guard.tempo,self.guard.first) <= self.guard.audio_end+1e-8)
         if self.whole_beats[whole]:
             return allowed
-        return tuple(t for t in allowed if 0 <= seconds_at_beat(whole+self.codec.phases[t], self.guard.tempo,
+        return tuple(t for t in allowed if 0 <= seconds_at_beat(self.codec.beat_at_phase(whole,t), self.guard.tempo,
                           self.guard.first) <= self.guard.audio_end + 1e-8)
 
     def filter_atom_start_choices(self, allowed, beat, completed):

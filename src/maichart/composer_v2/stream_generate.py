@@ -121,7 +121,7 @@ class EventSampler(WindowSampler):
     def __init__(self,model,dataset,song,points,device,rng,args,*,action_generator=None,history_exclude=(),
                  intent_options=None, review_context=None):
         self.progress=getattr(args,'_generation_progress',None)
-        self.model=model;self.codec=model.codec;self.dataset=dataset;self.song=song
+        self.model=model;self.codec=dataset.codec;self.dataset=dataset;self.song=song
         self.device=device;self.generator=rng;self.temperature=args.temperature;self.top_p=args.top_p
         self.action_temperature,self.action_top_p,_=_action_sampling(args)
         self.action_generator=rng if action_generator is None else action_generator
@@ -326,7 +326,7 @@ class EventSampler(WindowSampler):
         # the next one. Its sampling temperature, grammar and RNG still apply.
         self._committed_query=(tuple(target),self.cache['decode_state'],logits)
         return self._read_committed_hands(len(self.prefix)+len(target)-1)
-    def next(self,target,allowed,*,action=False):
+    def next(self,target,allowed,*,action=False,condition_greedy=False):
         if getattr(self,'progress',None) is not None:self.progress.pulse()
         if len(target)>=self.max_tokens//2:raise RefreshContext('Component budget reached inside next event')
         restart=getattr(self,'_restart_close',None)
@@ -343,6 +343,12 @@ class EventSampler(WindowSampler):
         relative=target[len(self._retry_base):] if tree is not None else None
         capture_head=action and getattr(self,'_capture_hand',False) and target[-1] in self.codec.phases
         choices=allowed if fixed_retry else getattr(self,'_free_choices',allowed)
+        if action:
+            generator,temperature,top_p=self.action_generator,self.action_temperature,self.action_top_p
+        else:
+            generator,temperature,top_p=self.generator,self.temperature,self.top_p
+        # Rank surviving complete timing branches even when the final draw is greedy.
+        retry_temperature = 1. if condition_greedy and temperature == 0. else temperature
         if restart is not None:
             # Preserve the model's preference to stop adding notes. Route the
             # disallowed closure's mass to abandoning this proposal instead
@@ -354,7 +360,7 @@ class EventSampler(WindowSampler):
                 and restart is None and getattr(self,'_probability',None) is None):
             token=allowed[0]
             if tree is not None:
-                tree.forced(relative,token,self.action_temperature if action else self.temperature,self._retry_condition)
+                tree.forced(relative,token,retry_temperature,self._retry_condition)
             # The next genuine choice processes the pending forced tokens in
             # one causal decode. No model probability or RNG draw is needed here.
             return token
@@ -389,10 +395,6 @@ class EventSampler(WindowSampler):
                     self._logits(target)
                 self._current_hand_plan=self._read_hand_plan()
                 self._proposal_hand=(hand_key,self._current_hand_plan)
-        if action:
-            generator,temperature,top_p=self.action_generator,self.action_temperature,self.action_top_p
-        else:
-            generator,temperature,top_p=self.generator,self.temperature,self.top_p
         raw_logits=logits
         grammar=getattr(self,'_audit_grammar',None) or getattr(self,'_free_choices',allowed)
         if action and cache_miss and (getattr(self,'_reference_free',None) is not None
@@ -412,12 +414,12 @@ class EventSampler(WindowSampler):
                 guided = guided.float().clone()
                 guided[self.codec.eos_id] -= penalty
         if tree is not None:
-            logits=tree.remember(relative,choices,raw_logits,temperature=temperature,guided_logits=guided)
+            logits=tree.remember(relative,choices,raw_logits,temperature=retry_temperature,guided_logits=guided)
             if self._retry_condition:
-                logits,allowed,scaled=tree.condition(relative,allowed,temperature)
+                logits,allowed,scaled=tree.condition(relative,allowed,retry_temperature)
                 if scaled:
                     self.retry_stats['conditioned_draws']=self.retry_stats.get('conditioned_draws',0)+1
-                    temperature=1.
+                    temperature=1. if temperature else 0.
         else:
             logits=guided
         if restart is not None and restart in allowed:
@@ -633,19 +635,60 @@ class EventSampler(WindowSampler):
         return self._fixed_retry_tree.reject(ids[offset:])
     def _time_beat(self, time):
         split = time.index(self.codec.phase_id)
-        return Fraction(int(''.join(self.codec.digits[i] for i in time[1:split]))) + self.codec.phases[time[-1]]
+        whole = int(''.join(self.codec.digits[i] for i in time[1:split]))
+        return self.codec.beat_at_phase(whole, time[-1])
 
     def _sample_time(self, target, after, end, bounds, fg, *, review_stop=False):
         lower, upper = bounds if bounds else (after, end)
+        opening_floor = getattr(getattr(self, 'song', None), 'first_event_after', -1)
+        aligned = self.codec.opening_onset
+        at_silence_boundary = (bounds is None and 0 <= opening_floor == lower < upper
+                               and (aligned is None or not lower < aligned[1] < upper))
+        if at_silence_boundary:
+            boundary_beat = math.floor(lower)
+            boundary_prefix = self.codec._time(Fraction(boundary_beat))[:-1]
+        else:
+            boundary_prefix = None
+        reselecting = False
         time = []
         while not time or time[-1] not in self.codec.phases:
             choices = self.codec.time_choices(time, lower, upper)
             self._audit_grammar = self.codec.time_choices(time, after, end) if bounds and self._probability else choices
             allowed = fg.filter_time_choices(choices,time,lower,upper) if fg is not None else choices
-            if not time and not review_stop and (bounds or not getattr(self,'retry_allow_eos',True)) and self.codec.at_id in choices:
+            if not time and not review_stop and (bounds or reselecting or not getattr(self,'retry_allow_eos',True)) and self.codec.at_id in choices:
                 allowed = tuple(t for t in allowed if t != self.codec.eos_id)
-            self._free_choices = allowed
-            token = self.next(target+time, allowed)
+            draw_choices = allowed
+            if time == boundary_prefix:
+                # The first audible beat may contain both silent and audible
+                # phases. Let the model propose its usual phase first, so a
+                # credible pickup survives. If there is nowhere else to put
+                # the onset, sample directly among the legal phases.
+                next_beat_floor = boundary_beat + self.codec._phase_order[-1]
+                later = self.codec.time_choices([], next_beat_floor, upper)
+                if fg is not None and self.codec.at_id in later:
+                    later = fg.filter_time_choices(later, [], next_beat_floor, upper)
+                if self.codec.at_id in later:
+                    before_boundary = Fraction(boundary_beat - 1)
+                    draw_choices = self.codec.time_choices(time, before_boundary, upper)
+                    self._audit_grammar = draw_choices
+                    if fg is not None:
+                        draw_choices = fg.filter_time_choices(draw_choices, time, before_boundary, upper)
+            self._free_choices = draw_choices
+            if at_silence_boundary:
+                token = self.next(target + time, draw_choices, condition_greedy=True)
+            else:
+                token = self.next(target + time, draw_choices)
+            if token not in allowed and time == boundary_prefix:
+                # Close only this integer beat. Its decimal extensions stay
+                # available, with the original probability of reaching them.
+                self._retry_tree.reject(time)
+                self.retry_stats['opening_silence_replans'] = self.retry_stats.get('opening_silence_replans', 0) + 1
+                self._rewind(target)
+                if self._probability is not None:
+                    self._probability = type(self._probability)()
+                time = []
+                reselecting = True
+                continue
             time.append(token)
             if token == self.codec.eos_id:
                 break
@@ -690,7 +733,7 @@ class EventSampler(WindowSampler):
             bounds = review_bounds if review_bounds is not None else getattr(self,'_gap_bounds',None)
             time = self._sample_time(target, after, end, bounds, fg, review_stop=review_stop)
             recovery = getattr(self, 'gap_recovery', None)
-            if recovery is not None and bounds is None and (opening_floor < 0 or getattr(getattr(self,'_active_guard',None),'prefix',())):
+            if recovery is not None and bounds is None:
                 proposed = None if time == [self.codec.eos_id] else self._time_beat(time)
                 prefix = getattr(self._active_guard,'prefix', ())
                 occupied = max((finish for _, _, finish, sustained in prefix if sustained), default=0.)
@@ -888,14 +931,29 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
     )
     exhaustion_policy=resolve_policy(getattr(args,'exhaustion_policy','auto'),config.sequence_policy)
     song=ComposerV2Song(audio_path.stem,audio_path,audio_path,5,args.level,[],clock,end,condition,audio=audio,condition_known=known)
-    from .leading_silence import first_event_after
-    song.first_event_after=first_event_after(timing_report.get('leading_silence',{}),clock,end,model.codec)
+    from .leading_silence import first_event_after, opening_onset
+    codec = model.codec
+    silence = timing_report.get('leading_silence', {})
+    song.first_event_after = first_event_after(silence, clock, end, codec)
+    if timing_report.get('tempo_detection') != 'legacy':
+        alignment = opening_onset(clock, silence, audio, codec)
+        if alignment is not None:
+            nominal, audible, attack = alignment
+            if song.first_event_after < audible < end:
+                codec = codec.with_opening_onset(nominal, audible)
+                aligned_sec = clock.at(audible)
+                # This is the first audible pulse. Earlier slots on its beat
+                # cannot become a separate event ahead of the downbeat token.
+                song.first_event_after = first_event_after(dict(silence, seconds=aligned_sec), clock, end, codec)
+                timing_report = dict(timing_report, opening_alignment=dict(
+                    nominal_beat=str(nominal), beat=str(audible), nominal_sec=clock.at(nominal),
+                    attack_sec=attack, aligned_sec=aligned_sec))
     guidance_requested=getattr(args,'radar_style_guidance',False)
     if guidance_requested:
         from .condition_guidance import ConditionGuidance, KEYS
         overrides=condition_report['overrides']
         if any(key in overrides for key in KEYS):
-            song._condition_guidance=ConditionGuidance(overrides,song,model.codec,device)
+            song._condition_guidance=ConditionGuidance(overrides,song,codec,device)
     song.summary=dict(audio.summary(160));song.summary['beats']=_beats_at_seconds(clock,song.summary['times_sec'])
     dataset_type = StreamDataset
     if levare:
@@ -906,13 +964,13 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
     dataset=dataset_type.__new__(dataset_type)
     if levare:
         dataset.cache_dir = getattr(args, 'cache_dir', None)
-    dataset.codec=model.codec;dataset.max_tokens=config.max_tokens;dataset.history_beats=config.history_beats
+    dataset.codec=codec;dataset.max_tokens=config.max_tokens;dataset.history_beats=config.history_beats
     dataset.window_beats=config.window_beats;dataset.future_beats=config.future_beats
     dataset.local_audio_block_beats=getattr(config,'local_audio_block_beats',1)
     from .onset_readout import effective_strength,phase_values
     onset_strength=effective_strength(getattr(args,'onset_strength',None),getattr(config,'onset_readout_policy','off'))
     dataset.onset_readout_policy=getattr(config,'onset_readout_policy','off') if onset_strength else 'off'
-    dataset.onset_phases=phase_values(model.codec) if onset_strength else None
+    dataset.onset_phases=phase_values(codec) if onset_strength else None
     # Same aligned reference and phase inputs as training, never the training-only
     # reference augmentation.
     dataset.structure_policy=getattr(config,'structure_policy','off')
@@ -1037,12 +1095,12 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
                 queued=pending_phrase.pop(0) if pending_phrase and attempt==0 else None
                 if attempt:pending_phrase.clear()
                 ids=queued[1] if queued else sampler.propose(target,after,end)
-                if ids==[model.codec.eos_id]:
-                    root_choices=model.codec.time_choices([],after,end)
-                    if not sampler.retry_allow_eos and model.codec.at_id in root_choices:
+                if ids==[codec.eos_id]:
+                    root_choices=codec.time_choices([],after,end)
+                    if not sampler.retry_allow_eos and codec.at_id in root_choices:
                         repairs.append(dict(reason='eos_is_not_physical_recovery',after=str(after)));continue
                     done=True;break
-                proposal=model.codec.decode_points(ids)[0];failed_beat=proposal.beat
+                proposal=codec.decode_points(ids)[0];failed_beat=proposal.beat
                 candidates=[queued if queued is not None else (proposal,ids)]
                 candidate_probabilities=[getattr(sampler,'last_probability_event',None)]
                 used_phrase=False
@@ -1107,7 +1165,7 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
                     except GrammarDeadEnd:
                         if getattr(args,'forward_feasibility',None)!='proven_v1':raise
                         continue
-                    candidates.append((model.codec.decode_points(alternative)[0],alternative))
+                    candidates.append((codec.decode_points(alternative)[0],alternative))
                     candidate_probabilities.append(getattr(sampler,'last_probability_event',None))
                 feasible=[];event_rank_rows=[]
                 for candidate_index,candidate in enumerate(candidates):
@@ -1196,7 +1254,7 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
             if points and rejected and budget_left and hold_release_repair:
                 from .release_repair import repair_hold_conflict
                 audit={}
-                repaired=repair_hold_conflict(points,rejected,tempo,clock,audio.duration_sec,model.codec,
+                repaired=repair_hold_conflict(points,rejected,tempo,clock,audio.duration_sec,codec,
                     attempted=release_trials,audit=audit,guard_options=tail_settings)
                 if repaired:
                     pending_phrase.clear()
@@ -1204,7 +1262,7 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
                     recovery.spend()
                     report['recovery_state_before_commit']=recovery.report()
                     duration_repairs.append(report);history_edited=True
-                    selected=(.5,witness,model.codec.encode_points([witness]),trial)
+                    selected=(.5,witness,codec.encode_points([witness]),trial)
                     print('composer_v2_hold_release_repair '+json.dumps(report),flush=True)
                 elif audit['native_checks'] or audit['duplicate_trials']:
                     repairs.append(dict(reason='hold_duration_repair_unresolved',after=str(after),**audit))
@@ -1221,7 +1279,7 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
             elif exhaustion_policy=='downgrade_or_skip':
                 resolved=downgrade_or_skip_conflict(guard,rejected,after)
                 if duration_failures and (resolved is None or resolved['kind']=='skipped_beat'):
-                    duration_result=recover_grid_duration(guard,model.codec,duration_failures,after,end)
+                    duration_result=recover_grid_duration(guard,codec,duration_failures,after,end)
                     if duration_result is not None and (
                         resolved is None or duration_result['kind']=='downgraded'
                         or duration_result['skip_until_beat']<resolved['skip_until_beat']
@@ -1238,7 +1296,7 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
                             entry['duration_failure']=resolved['duration_failure']
                         downgraded_or_skipped.append(entry)
                         encoded=resolved.get('encoded')
-                        selected=(.5,point,model.codec.encode_points([point]) if encoded is None else encoded,trial)
+                        selected=(.5,point,codec.encode_points([point]) if encoded is None else encoded,trial)
                         print('composer_v2_conflict_downgraded '+json.dumps(entry,ensure_ascii=False),flush=True)
                     elif resolved['kind']=='skipped_beat':
                         skip_to=resolved['skip_until_beat']
@@ -1260,7 +1318,7 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
                         reason='recovery_budget_exhausted' if not recovery.available else 'recovery_unavailable',
                         conflicts=details,**recovery.report())
                     bypassed_events.append(warning)
-                    selected=(.5,point,model.codec.encode_points([point]),trial)
+                    selected=(.5,point,codec.encode_points([point]),trial)
                     print('composer_v2_conflict_admitted '+json.dumps(warning,ensure_ascii=False),flush=True)
         if selected is None:
             from .diagnostics import write_failure_snapshot
@@ -1396,11 +1454,13 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
                     return None
                 return candidate
 
-            points,guard,levare_review_report=review(points,guard,codec=model.codec,song=song,tempo=tempo,
+            points,guard,levare_review_report=review(points,guard,codec=codec,song=song,tempo=tempo,
                 end_beat=end,new_guard=review_guard,inspect=inspect,infill=infill,bypassed_events=bypassed_events)
     progress.update(force=True,stage='exporting',events=len(points))
     from .tail_guard import cleanup
     points,tail_report=cleanup(points,tempo,first,guard)
+    if codec.opening_onset is not None:
+        timing_report['opening_alignment']['used'] = bool(points and points[0].beat == codec.opening_onset[1])
     export_end=Fraction(math.ceil(end*config.ticks_per_beat),config.ticks_per_beat)
     output=write_playable_chart(args.output,points,tempo_changes=[t for t in tempo if t.beat<=end],bpm=tempo[0].bpm,
         first=first,end_beat=export_end,title=chart_meta['title'],artist=chart_meta['artist'],
@@ -1458,7 +1518,7 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
                 # Native repair/cleanup may synthesize an event. Identify this
                 # forced beat explicitly; its notes never enter the prediction.
                 replay = make_sampler(points[:index])
-                replay._logits(model.codec._time(point.beat))
+                replay._logits(codec._time(point.beat))
                 vectors.append(replay._read_hand_plan());origins.append('repair_replay')
         values = torch.stack(vectors).cpu().tolist() if vectors else []
         # The first weak teacher was measured on short rim episodes clear of
