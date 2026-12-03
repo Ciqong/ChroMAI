@@ -10,7 +10,7 @@ from maichart.composer_v2.model import ComposerV2, positions
 from .data import ACTION_ROLES, LIFT, MUSIC_DIM, RELATION_DIM, MAX_CHANGES, audio_evidence
 from .training_gru import TrainingGRU
 from .selection import ActionSelector, choose_actions
-from .sections import anchor_profile, section_event_density
+from .sections import anchor_profile, edited_section_density, section_event_density
 from .family import PHRASE_SELECTOR, PHRASE_WRITER
 from .phrase_codes import CODE_COUNT, PhraseCodes, nucleus
 
@@ -353,6 +353,8 @@ class Levare(ComposerV2):
                batch.get('intent_strength', 1.) > 0.)
         if reusable and 'curve_section_override' in batch:
             key += (batch['curve_edit_key'], batch.get('intensity_strength', 1.))
+        if reusable and 'curve_edit' in batch:
+            key += (batch['curve_edit'].key,)
         if reusable and key in self._levare_cache:
             plan, hidden = self._levare_cache[key]
         else:
@@ -370,9 +372,14 @@ class Levare(ComposerV2):
     def _plan_recording(self,batch,music,summary,seed,cache):
         if self.config.levare_action_selection and getattr(getattr(self,'intensity',None),'enhanced',False):
             rates=cache['curve_rates'][...,0].detach()
-            if 'curve_section_override' in batch:
-                rates=rates.lerp(batch['curve_section_override'][...,0],batch.get('intensity_strength',1.))
-            batch=dict(batch,section_density=section_event_density(rates,batch['curve_widths'],batch))
+            if 'curve_edit' in batch:
+                edit = batch['curve_edit']
+                density = edited_section_density(rates, edit.section_events, batch['curve_widths'], batch, edit.direct)
+            else:
+                if 'curve_section_override' in batch:
+                    rates=rates.lerp(batch['curve_section_override'][...,0],batch.get('intensity_strength',1.))
+                density = section_event_density(rates, batch['curve_widths'], batch)
+            batch=dict(batch,section_density=density)
         return self._plan(batch,music,summary,seed)
 
     def _read_edit(self, x, beats, context):

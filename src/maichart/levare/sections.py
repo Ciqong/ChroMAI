@@ -35,8 +35,8 @@ def acoustic_sections(mel):
 PROFILE = ('events', 'sustained_heads', 'chords', 'sweep_starts', 'turns')
 
 
-def section_event_density(rates, widths, batch):
-    """Integrate one-second rates across the actual acoustic section boundaries."""
+def _section_means(values, widths, batch):
+    """Integrate each channel over the actual acoustic section boundaries."""
     grid = batch['levare_music_seconds']
     valid = batch['levare_music_mask']
     ids = batch['levare_music_section']
@@ -44,12 +44,31 @@ def section_event_density(rates, widths, batch):
     time = torch.where(valid, grid.clamp_min(0).minimum(duration), duration)
     time = torch.cat((torch.zeros_like(time[:, :1]), time[:, 1:], duration), 1)
     step = widths.amax(1, keepdim=True).clamp_min(1.)
-    cell = (time/step).long().clamp_max(rates.size(1)-1)
-    integral = F.pad((rates*widths).cumsum(1), (1, 0))
-    mass = integral.gather(1, cell) + (time-cell*step)*rates.gather(1, cell)
-    counts = torch.zeros_like(grid).scatter_add(1, ids, mass.diff(dim=1))
+    cell = (time/step).long().clamp_max(values.size(1)-1)
+    cells = cell[..., None].expand(-1, -1, values.size(-1))
+    integral = F.pad((values * widths[..., None]).cumsum(1), (0, 0, 1, 0))
+    mass = integral.gather(1, cells) + (time - cell * step)[..., None] * values.gather(1, cells)
+    groups = ids[..., None].expand(-1, -1, values.size(-1))
+    counts = mass.new_zeros(groups.shape).scatter_add(1, groups, mass.diff(dim=1))
     seconds = torch.zeros_like(grid).scatter_add(1, ids, time.diff(dim=1))
-    return (counts/seconds.clamp_min(1e-6)).gather(1, ids).clamp_min(0).log1p()
+    return (counts / seconds.clamp_min(1e-6)[..., None]).gather(1, groups)
+
+
+def section_event_density(rates, widths, batch):
+    return _section_means(rates[..., None], widths, batch)[..., 0].clamp_min(0).log1p()
+
+
+def edited_section_density(automatic, edited, widths, batch, direct):
+    if direct == 1.:
+        return section_event_density(edited, widths, batch)
+    delta = edited.log1p() - automatic.log1p()
+    values = torch.stack((automatic, edited, delta, delta.square()), dim=-1)
+    base, target, mean, square_mean = _section_means(values, widths, batch).unbind(-1)
+    # The fraction of edit energy explained by one constant change across the
+    # section. Uniform edits pass through; local or opposing edits stay mainly
+    # with the writer instead of recasting the whole musical passage.
+    shared = (mean.square() / square_mean.clamp_min(1.e-12)).clamp(0., 1.)
+    return torch.lerp(base.clamp_min(0).log1p(), target.clamp_min(0).log1p(), shared + direct * (1. - shared))
 
 
 def anchor_profile(profile, density):

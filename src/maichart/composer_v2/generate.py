@@ -51,7 +51,7 @@ def parser():
     result.add_argument('--radar-style-guidance',action='store_true',
                         help='Enhance explicitly set peak density and note type preferences on continuous Radar/Style checkpoints')
     result.add_argument('--intensity-curve',default=None,help='Edited Composer v2 rate profile JSON; omitted uses the trained audio prediction')
-    result.add_argument('--intensity-strength',type=float,default=1.,help='Blend of edited and automatically predicted curves, 0–1')
+    result.add_argument('--intensity-strength',type=float,default=1.,help='Edited curve influence: 0 automatic, 1 soft edits, 2 exact edited rates')
     result.add_argument('--seed', type=int, default=0)
     result.add_argument('--temperature', type=float, default=GENERATION_DEFAULTS['temperature'],
                         help='Timing temperature and the default configuration temperature')
@@ -415,8 +415,8 @@ def generate(args, *, model_override=None, payload_override=None, audio_store_ov
     from .generation_progress import get_progress
     progress=get_progress(args)
     progress.update(force=True,stage='loading_checkpoint' if payload_override is None else 'generating')
-    strength=getattr(args,'intensity_strength',1.)
-    if not math.isfinite(strength) or not 0<=strength<=1:raise ValueError('intensity_strength must be in 0–1')
+    from .intensity import edit_strength
+    edit_strength(getattr(args,'intensity_strength',1.))
     strength=getattr(args,'intent_strength',1.)
     if not math.isfinite(strength) or not 0<=strength<=1:raise ValueError('intent_strength must be in 0–1')
     from .tail_guard import playability_options

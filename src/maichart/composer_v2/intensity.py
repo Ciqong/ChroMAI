@@ -23,6 +23,16 @@ AUX_WEIGHT = .05
 BIN_SECONDS = 2.
 
 
+def edit_strength(value):
+    try:
+        strength = float(value)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError('编辑曲线影响强度须在 0 到 2 之间') from error
+    if isinstance(value, bool) or not math.isfinite(strength) or not 0 <= strength <= 2:
+        raise ValueError('编辑曲线影响强度须在 0 到 2 之间')
+    return strength
+
+
 @lru_cache(maxsize=65536)
 def note_heads(text):
     from maichart.notes import parse_timing_point_notes
@@ -83,7 +93,8 @@ def authored_targets(song, policy=POLICY):
 
 
 def query_indices(song, clocks, policy=POLICY):
-    times=curve_grid(song,policy)['times']
+    edit = getattr(song, 'curve_edit', None)
+    times = edit.times if edit is not None else curve_grid(song,policy)['times']
     seconds=song.clock.at_floats(np.asarray(clocks,dtype=np.float64))
     queries=seconds[:,None]+np.asarray(LOOKAHEAD_SEC)
     right=np.clip(np.searchsorted(times,queries,side='right'),0,len(times)-1)
@@ -92,7 +103,9 @@ def query_indices(song, clocks, policy=POLICY):
     result=dict(curve_left=torch.as_tensor(left),curve_right=torch.as_tensor(right),
                 curve_mix=torch.as_tensor(weight,dtype=torch.float32))
     edited=getattr(song,'intensity_input_profile',None)
-    if edited is not None:
+    if edit is not None and edit.direct > 0:
+        result['curve_override_queries'] = torch.from_numpy(edit.requested_at(queries).astype(np.float32))
+    elif edited is not None:
         points=edited['points'];stamps=[p['time_sec'] for p in points]
         event=np.interp(queries,stamps,[p['event_rate'] for p in points])
         extra=np.interp(queries,stamps,[p['object_rate']-p['event_rate'] for p in points])
@@ -123,16 +136,85 @@ def validate_profile(profile):
     return profile
 
 
-def profile_rates(profile,song,policy=POLICY):
+def check_profile_for_song(profile, song):
     validate_profile(profile)
     identity=getattr(song.audio,'identity',{})
     if profile.get('audio_sha256')!=identity.get('audio_sha256'):
         raise ValueError('强度曲线对应的音频已变化，请重新预测或导入匹配曲线')
     if abs(profile['duration_sec']-song.audio.duration_sec)>.05:raise ValueError('强度曲线与音频时长不符')
+
+
+def profile_rates(profile,song,policy=POLICY):
+    check_profile_for_song(profile, song)
     points=profile['points'];times=[p['time_sec'] for p in points]
     events=np.interp(curve_grid(song,policy)['times'],times,[p['event_rate'] for p in points])
     extra=np.interp(curve_grid(song,policy)['times'],times,[p['object_rate']-p['event_rate'] for p in points])
     return torch.as_tensor(np.stack((events,extra),-1),dtype=torch.float32)
+
+
+class CurveEdit:
+    """Resolve an edit once against this recording's prediction, before planning and decoding."""
+
+    def __init__(self, profile, song, policy, strength, digest):
+        check_profile_for_song(profile, song)
+        self.strength = edit_strength(strength)
+        self.direct = max(0., self.strength - 1.)
+        self.key = (digest, self.strength)
+        self.policy = policy
+        self.audio_sha256 = song.audio.identity['audio_sha256']
+        self.duration = float(song.audio.duration_sec)
+        self.native_times = curve_grid(song, policy)['times']
+        points = profile['points']
+        self.requested_times = np.array([p['time_sec'] for p in points])
+        self.requested = np.array([(p['event_rate'], p['object_rate'] - p['event_rate']) for p in points], dtype=np.float64)
+        self.times = np.union1d(self.native_times, self.requested_times)
+        self.context = None
+        self.section_events = None
+        self.profile = None
+
+    @staticmethod
+    def _interpolate(query, times, values):
+        return np.stack([np.interp(query, times, channel) for channel in values.T], axis=-1)
+
+    def requested_at(self, query):
+        return self._interpolate(query, self.requested_times, self.requested)
+
+    def resolve(self, rates, context):
+        if self.context is not None:
+            return self.context
+        predicted = rates[0].detach().float().cpu().numpy()
+        native = predicted.astype(np.float64)
+        base = self._interpolate(self.times, self.native_times, np.log1p(native))
+        # The editor stores total heads as a float32 sum. Compare its extra
+        # heads to the same published representation so an export/import round
+        # trip has exactly zero residual, including on an untouched channel.
+        displayed_extra = predicted.sum(axis=1).astype(np.float64) - native[:, 0]
+        displayed = base.copy()
+        displayed[:, 1] = np.interp(self.times, self.native_times, np.log1p(displayed_extra))
+        target = self._interpolate(self.times, self.requested_times, np.log1p(self.requested))
+        # In the decoder's log(1 + rate) units, small edits have unit slope.
+        # At standard strength an extreme edit can change 1 + rate by up to
+        # a factor of two in either direction. The prediction itself is intact.
+        span = math.log(2.)
+        delta = min(self.strength, 1.) * span * np.tanh((target - displayed) / span)
+        if np.array_equal(self.times, self.native_times):
+            base_context = context
+        else:
+            native_context = context[0].detach().float().cpu().numpy()
+            expanded = self._interpolate(self.times, self.native_times, native_context)
+            base_context = torch.from_numpy(expanded).to(context).unsqueeze(0)
+        resolved = base_context + torch.from_numpy(delta).to(context).unsqueeze(0)
+        effective = np.expm1(base + delta).clip(0.)
+        if self.direct > 0:
+            effective = effective * (1. - self.direct) + self.requested_at(self.times) * self.direct
+        native_rows = np.searchsorted(self.times, self.native_times)
+        self.section_events = torch.from_numpy(effective[native_rows, 0]).to(rates).unsqueeze(0)
+        self.profile = dict(schema=SCHEMA, policy=self.policy, duration_sec=self.duration,
+                            audio_sha256=self.audio_sha256, units='onsets_and_note_heads_per_second',
+                            points=[dict(time_sec=float(t), event_rate=float(e), object_rate=float(e + x))
+                                    for t, (e, x) in zip(self.times, effective)])
+        self.context = resolved
+        return resolved
 
 
 def add_item(item,song,clocks,*,training,policy=POLICY):

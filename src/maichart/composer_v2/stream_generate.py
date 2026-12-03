@@ -145,7 +145,10 @@ class EventSampler(WindowSampler):
         from .onset_readout import effective_strength
         self.batch['onset_strength'] = effective_strength(getattr(args,'onset_strength',None),
             getattr(model.config,'onset_readout_policy','off'))
-        self.batch['intensity_strength']=getattr(args,'intensity_strength',1.)
+        edit = getattr(song, 'curve_edit', None)
+        self.batch['intensity_strength'] = edit.direct if edit is not None else getattr(args,'intensity_strength',1.)
+        if edit is not None:
+            self.batch['curve_edit'] = edit
         if 'curve_section_override' in self.batch:
             self.batch['curve_edit_key']=song.descriptor_cache.get('curve_edit_key')
         if hasattr(model,'hand_memory'):
@@ -157,9 +160,12 @@ class EventSampler(WindowSampler):
         if intent_options is not None and 'intent_plan' not in intent_options:
             intent_options['intent_plan'] = self.cache.get('intent_plan')
         if getattr(model.config,'intensity_policy','off')!='off' and not hasattr(dataset,'intensity_profile'):
-            from .intensity import serialize,blend_profile
-            dataset.intensity_profile=blend_profile(serialize(self.cache['curve_context'][0].expm1(),song,dataset.intensity_policy),
-                getattr(song,'intensity_input_profile',None),self.batch['intensity_strength'])
+            if edit is not None:
+                dataset.intensity_profile = edit.profile
+            else:
+                from .intensity import serialize,blend_profile
+                dataset.intensity_profile=blend_profile(serialize(self.cache['curve_context'][0].expm1(),song,dataset.intensity_policy),
+                    getattr(song,'intensity_input_profile',None),self.batch['intensity_strength'])
         self.retry_stats={};self._retry_scope=None
         self._fixed_retry_scope=None;self._fixed_retry_tree=None;self._retry_offset=0
         need_ranking_probabilities=getattr(args,'phrase_rank_policy',None) in ('comfort_v2','likelihood_veto_v1')
@@ -915,14 +921,15 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
     dataset.future_configuration_policy=getattr(config,'future_configuration_policy','off')
     dataset.spatial_policy=getattr(config,'spatial_policy','off')
     if getattr(args,'intensity_curve',None):
-        from .intensity import profile_rates
+        from .intensity import CurveEdit, check_profile_for_song
         raw_profile=Path(args.intensity_curve).read_bytes()
         profile=json.loads(raw_profile.decode('utf-8'))
-        edited_rates=profile_rates(profile,song,dataset.intensity_policy)
-        if getattr(getattr(model,'intensity',None),'enhanced',False):
-            song.descriptor_cache['edited_section_rates']=edited_rates
-            song.descriptor_cache['curve_edit_key']=hashlib.sha256(raw_profile).hexdigest()
-        song.intensity_input_profile=profile
+        strength = getattr(args, 'intensity_strength', 1.)
+        if strength:
+            song.curve_edit = CurveEdit(profile, song, dataset.intensity_policy, strength,
+                                        hashlib.sha256(raw_profile).hexdigest())
+        else:
+            check_profile_for_song(profile, song)
     dataset.reference_augmentation=False;dataset.refresh_events=config.refresh_events
     requested_selection=getattr(args,'reference_selection','auto') or 'auto'
     # Older checkpoints keep their REF layout; 'aligned' only changes which
@@ -1581,6 +1588,8 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
     report['intensity_curve']=dict(policy=dataset.intensity_policy,
         source='off' if dataset.intensity_policy=='off' else 'edited' if getattr(args,'intensity_curve',None) else 'model',
         strength=getattr(args,'intensity_strength',1.),profile=getattr(dataset,'intensity_profile',None))
+    if getattr(args, 'intensity_curve', None):
+        report['intensity_curve']['blend_policy'] = 'bounded_log_edit_v1'
     if bypassed_events:
         from .diagnostics import write_conflict_snapshot
         assessment=conflict_assessment(points,tempo,first,guard)

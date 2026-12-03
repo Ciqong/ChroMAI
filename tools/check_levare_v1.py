@@ -17,6 +17,55 @@ from maichart.levare.sections import acoustic_sections
 from maichart.levare.selection import choose_actions
 
 
+def check_curve_edits(song):
+    from copy import copy
+    from maichart.composer_v2.data import _beats_at_seconds
+    from maichart.composer_v2 import intensity
+    from maichart.levare.sections import edited_section_density
+
+    rates = torch.tensor([[[.1234567, .3456789], [6., 1.25], [4., .375], [2., .75]]])
+    context = rates.log1p()
+    profile = intensity.serialize(rates[0], song, intensity.ENHANCED)
+    neutral = intensity.CurveEdit(profile, song, intensity.ENHANCED, 1., 'original')
+    assert torch.equal(neutral.resolve(rates, context), context)
+    assert torch.equal(neutral.section_events, rates[..., 0])
+
+    requested = {**profile, 'points': [dict(time_sec=.75, event_rate=0., object_rate=0.),
+                                       dict(time_sec=2.25, event_rate=1000., object_rate=1001.)]}
+    clocks = _beats_at_seconds(song.clock, np.array([.75, 1.25, 2.25]))
+    module = intensity.IntensityContext(6).eval()
+    with torch.no_grad():
+        module.projection.weight.copy_(torch.eye(6))
+        original = copy(song)
+        original.intensity_input_profile = requested
+        legacy_batch = {k: v[None] for k, v in intensity.query_indices(original, clocks, intensity.ENHANCED).items()}
+        previous = module(context, {**legacy_batch, 'intensity_strength': 1.}, start=0)
+        for strength in (.5, 1., 1.5, 2.):
+            view = copy(song)
+            edit = view.curve_edit = intensity.CurveEdit(requested, view, intensity.ENHANCED, strength, 'edit')
+            hints = edit.resolve(rates, context)
+            batch = {k: v[None] for k, v in intensity.query_indices(view, clocks, intensity.ENHANCED).items()}
+            result = module(hints, {**batch, 'intensity_strength': edit.direct}, start=0)
+            actual = result[0, :, 0].expm1()
+            reported = {p['time_sec']:p['event_rate'] for p in edit.profile['points']}
+            torch.testing.assert_close(actual[[0, 2]], torch.tensor([reported[.75], reported[2.25]]))
+            if strength <= 1.:
+                assert 0 < reported[.75] < 1 and 4 < reported[2.25] < 12
+            if strength == 2.:
+                torch.testing.assert_close(result, previous, rtol=0., atol=0.)
+
+    bounds = dict(levare_music_seconds=torch.tensor([[0., 1., 2., 3.]]),
+                  levare_music_section=torch.zeros(1, 4, dtype=torch.long),
+                  levare_music_mask=torch.ones(1, 4, dtype=torch.bool))
+    base = torch.full((1, 4), 5.)
+    widths = torch.ones_like(base)
+    mixed = torch.tensor([[2., 11., 2., 11.]])  # Equal and opposite edits in log(1 + rate).
+    torch.testing.assert_close(edited_section_density(base, mixed, widths, bounds, 0.).expm1(), base)
+    torch.testing.assert_close(edited_section_density(base, mixed, widths, bounds, 1.).expm1(), mixed.mean().expand_as(base))
+    uniform = torch.full_like(base, 8.)
+    torch.testing.assert_close(edited_section_density(base, uniform, widths, bounds, 0.).expm1(), uniform)
+
+
 def check(root):
     from maichart.composer_v2.defaults import resolve_musical_context
     assert resolve_musical_context('auto', 0., sequence_policy='continuous_events_v1',
@@ -35,6 +84,7 @@ def check(root):
     dataset = LevareDataset(manifest, cache_dir=root/'cache', audio_backend='native', max_tokens=128, landmark_actions=True,
                             onset_readout_policy='phase_audio_v1')
     song = dataset.songs[0]
+    check_curve_edits(song)
     for end in range(len(song.points) + 1):
         assert dataset.history_boundary(song.points, end, song.history_token_offsets) == dataset.history_boundary(song.points, end)
     item = dataset.build_stream(song, [], Fraction(0))

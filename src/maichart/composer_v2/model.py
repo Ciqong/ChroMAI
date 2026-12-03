@@ -659,6 +659,8 @@ class ComposerV2(nn.Module):
         if hasattr(self,'intensity'):
             result['condition']=self.condition_context(batch)
             result['curve_rates'],result['curve_context']=self.intensity.plan(song,batch,training=self.training)
+            if 'curve_edit' in batch:
+                result['curve_context'] = batch['curve_edit'].resolve(result['curve_rates'], result['curve_context'])
         if hasattr(self, 'onset_readout') and batch.get('onset_strength', 1.) != 0:
             result['onset_scores'] = self.onset_readout(batch)
         if hasattr(self, 'intent') and batch.get('intent_mode', 'soft' if self.training else 'off') == 'soft':

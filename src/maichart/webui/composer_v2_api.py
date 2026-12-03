@@ -1090,12 +1090,11 @@ def prepare_generation(payload, *, runtime, inspections=None, preview=False):
     _arg(args,'--parallel',parallel)
     profile=payload.get('intensity_profile')
     if profile is not None:
-        from maichart.composer_v2.intensity import validate_profile
+        from maichart.composer_v2.intensity import edit_strength, validate_profile
         validate_profile(profile)
         if (checked.get('model_config') or {}).get('intensity_policy','off')=='off':
             raise ValueError('此检查点未训练强度曲线，不能使用编辑曲线')
-        strength=_float(payload,'intensity_strength',1.,minimum=0)
-        if strength>1:raise ValueError('编辑曲线强度必须在0–1之间')
+        strength=edit_strength(payload.get('intensity_strength',1.))
         import uuid
         profile_path=runtime.INTENSITY_ROOT/(uuid.uuid4().hex+'.composer_v2_curve.json')
         if not preview:
