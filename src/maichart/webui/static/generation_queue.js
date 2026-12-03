@@ -15,8 +15,7 @@
     "写法与候选": {
       count:"v2GenerateCount", parallel:"v2GenerateParallel", candidates:"v2GenerateCandidates", phrase_search:"v2GeneratePhraseSearch",
       phrase_rank_policy:"v2GeneratePhraseRankPolicy", phrase_beats:"v2GeneratePhraseBeats", phrase_commit_beats:"v2GeneratePhraseCommitBeats",
-      self_refine:"v2GenerateSelfRefine", levare_review:"v2GenerateLevareReview", configuration_recovery:"v2GenerateConfigurationRecovery", intent_mode:"v2GenerateIntentMode",
-      intent_temperature:"v2GenerateIntentTemperature", intent_top_p:"v2GenerateIntentTopP",
+      self_refine:"v2GenerateSelfRefine", levare_review:"v2GenerateLevareReview", configuration_recovery:"v2GenerateConfigurationRecovery",
       reference_selection:"v2GenerateReferenceSelection", reference_strength:"v2GenerateReferenceStrength",
       recent_configuration_strength:"v2GenerateRecentConfigurationStrength", eos_suppression:"v2GenerateEosSuppression",
       recover_music_gaps:"v2GenerateRecoverMusicGaps",
@@ -33,6 +32,9 @@
       device:"v2GenerateDevice", audio_device:"v2GenerateAudioDevice", inference_backend:"v2GenerateInferenceBackend",
       cpu_threads:"v2GenerateCpuThreads", cache_dir:"v2GenerateCacheDir", max_events:"v2GenerateMaxEvents",
       record_candidate_probabilities:"v2GenerateRecordCandidateProbabilities", designer:"designer",
+    },
+    "高级设置 · 编排构思": {
+      intent_mode:"v2GenerateIntentMode", intent_temperature:"v2GenerateIntentTemperature", intent_top_p:"v2GenerateIntentTopP",
     },
   };
   const labels = {

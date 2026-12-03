@@ -1385,9 +1385,6 @@
       <div class="form-grid">
         <label class="field" data-v2-phrase-search>生成方式<select id="v2GeneratePhraseSearch"><option value="auto" selected>自动（先定节奏，再选配置）</option><option value="layout">先定节奏，再选配置</option><option value="joint">节奏与配置一起比较</option><option value="event">逐步生成（速度最快）</option><option value="hybrid">保留拍点，尝试不同双押物量（实验）</option></select><small id="v2PhraseSearchHelp">默认先定节奏，再比较键位和动作；“节奏与配置一起比较”也会尝试不同的出音时间。整段试写范围都是休止时，保留模型原本的选择。增加比较会更慢。</small></label>
         <label class="field" data-v2-phrase-search>手感与选优偏好<select id="v2GeneratePhraseRankPolicy"><option value="auto" selected>自动（跟随音乐比较写法）</option><option value="music_flow_v1">跟随音乐比较写法</option><option value="music_plan_v1">参考模型预测的动作走向（实验）</option><option value="comfort_v1">偏好省力写法</option><option value="comfort_v2">按模拟手感选优</option><option value="likelihood_veto_v1">模型灵感优先＋手感底线保护（可选调优）</option></select><small>自动按落点和重音比较写法，内部对比写法数默认 2 种。实验选项会额外比较模型预测的动作走向。几种写法同样合适时保留第一种。</small></label>
-        <label class="field" data-v2-phrase-intent>编排构思<select id="v2GenerateIntentMode"><option value="auto" selected>原有构思（默认）</option><option value="learned" hidden>加用新构思（实验）</option><option value="off">关闭构思（对照）</option></select><small id="v2GenerateIntentHelp">沿用检查点已有的编排方式。</small></label>
-        <label class="field" data-v2-intent-sampling hidden>构思温度<input id="v2GenerateIntentTemperature" type="number" min="0" max="2" step="any" placeholder="自动"><small>设为 0 时选排第一的构思。调高会更愿意尝试其他构思。留空用默认值。</small></label>
-        <label class="field" data-v2-intent-sampling hidden>构思 Top-p<input id="v2GenerateIntentTopP" type="number" min="0" max="1" step="any" placeholder="自动"><small>数值越小，可选的构思越少。填大于 0 且不超过 1 的数，或留空用默认值。</small></label>
         <label class="field">每次内部对比写法数<select id="v2GenerateCandidates"><option value="1">1种（不比较，最快）</option><option value="2" selected>2种（推荐，兼顾速度与质量）</option><option value="4">4种（多试几种，耗时较长）</option></select><small>AI 在后台打草稿挑最好的一版输出。想自己听几张完整成谱挑一张，请改右侧「生成张数」。</small></label>
         <label class="checkbox-field" data-v2-phrase-search><input id="v2GenerateConfigurationRecovery" type="checkbox"><span>连续单键试写（实验）</span><small>默认关闭。单键连打持续很久且音乐变化时，省略部分重复前文，保留拍点和同拍数量，额外试写配置。采用后暂时停用谱面参考，直到旧前文滑出上下文。</small></label>
         <label class="checkbox-field" data-v2-phrase-search><input id="v2GenerateEosSuppression" type="checkbox"><span>抑制提前结束（EOS）</span><small>降低歌曲中途结束整谱的概率，接近音频尾部时逐渐减弱。曲尾最后 8 秒由模型正常收束。</small></label>
@@ -1433,6 +1430,14 @@
   <details class="settings-section" data-advanced>
     <summary>高级生成设置</summary>
     <div class="settings-content">
+      <details id="v2GenerateIntentSettings" class="settings-section">
+        <summary>编排构思与采样</summary>
+        <div class="settings-content form-grid">
+          <label class="field" data-v2-phrase-intent>编排构思<select id="v2GenerateIntentMode"><option value="auto" selected>原有构思（默认）</option><option value="learned" hidden>加用新构思（实验）</option><option value="off">关闭构思（对照）</option></select><small id="v2GenerateIntentHelp">沿用检查点已有的编排方式。</small></label>
+          <label class="field" data-v2-intent-sampling hidden>编排温度<input id="v2GenerateIntentTemperature" type="number" min="0" max="2" step="any" placeholder="留空沿用原采样"><small>设为 0 时选排第一的构思。调高会更愿意尝试其他构思。</small></label>
+          <label class="field" data-v2-intent-sampling hidden>编排 Top-p<input id="v2GenerateIntentTopP" type="number" min="0" max="1" step="any" placeholder="留空沿用原采样"><small>数值越小，可选的构思越少。填写时须大于 0 且不超过 1。</small></label>
+        </div>
+      </details>
       <div class="form-grid">
         <label class="field">音频特征缓存<input id="v2GenerateCacheDir" type="text" value="cache/chart_composer_v2"><small>同一首歌二次改参数重生成时直接秒读缓存。</small></label>
         <label class="field">生成设备<select id="v2GenerateDevice"><option value="auto" selected>auto（优先显卡）</option><option value="cuda">cuda（NVIDIA 显卡）</option><option value="cpu">cpu（处理器）</option></select></label>

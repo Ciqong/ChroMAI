@@ -197,8 +197,8 @@ function composerV2GenerationPayload(options={}) {
   if(intent && !intent.disabled && intent.value!=='auto')payload.intent_mode=intent.value;
   if(currentGenerationFamily()==='levare_v1' && payload.intent_mode!=='off') {
     for (const [key, selector, label, limits] of [
-      ['intent_temperature', '#v2GenerateIntentTemperature', '构思温度', {min:0,max:2}],
-      ['intent_top_p', '#v2GenerateIntentTopP', '构思 Top-p', {min:0,max:1,exclusiveMin:true}],
+      ['intent_temperature', '#v2GenerateIntentTemperature', '编排温度', {min:0,max:2}],
+      ['intent_top_p', '#v2GenerateIntentTopP', '编排 Top-p', {min:0,max:1,exclusiveMin:true}],
     ]) {
       const control=element(selector);
       if(control && !control.disabled && control.value.trim())payload[key]=v2NumericValue(control.value,label,limits);
@@ -388,7 +388,7 @@ function requireV2SplitSamplingSupport(status,payload) {
     throw new Error('关闭编排构思的对照选项需要新版 WebUI 后台。');
   if((payload.intent_mode==='learned' || payload.intent_temperature!=null || payload.intent_top_p!=null)
       && !status.training_capabilities?.levare_phrase_codes)
-    throw new Error('加用新构思或调整构思温度、Top-p 需要新版 WebUI 后台。');
+    throw new Error('加用新构思或调整编排温度、Top-p 需要新版 WebUI 后台。');
   if(payload.eos_suppression && !status.training_capabilities?.composer_v2_eos_suppression)
     throw new Error('请重启更新后的 WebUI，再启用提前结束抑制。');
   if(payload.recover_music_gaps && !status.training_capabilities?.composer_v2_music_gap_recovery)
@@ -7748,6 +7748,7 @@ function applyV2GenPreset(presetName) {
         v2GenerateForwardFeasibility: "balanced_v1", v2GenerateCount: 1,
         v2GenerateTemperature: 0.9, v2GenerateTopP: 0.95,
         v2GenerateActionTemperature: 0.9, v2GenerateActionTopP: 0.95,
+        v2GenerateIntentMode: "auto", v2GenerateIntentTemperature: "", v2GenerateIntentTopP: "",
       },
       note: '已套用「推荐稳妥写谱」。先定节奏，再试写两种配置，并启用防撞尾与下笔前防锁。',
     },
