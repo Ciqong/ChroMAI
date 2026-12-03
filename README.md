@@ -4,6 +4,13 @@
 
 **ChroMAI** 是基于 **Composer v2（`chart_composer_v2`）** 连续事件流架构的 maimai DX 谱面生成与训练工具。直接从音乐音频续写完整 Simai 谱面（`maidata.txt`），支持自动变速识别与节拍校准、拍内声学起音参考、实时物理无理（Muri）检查与回退修复，并内置网页端谱面预览播放器。
 
+> [!CAUTION]
+> **重要公告｜模型权重公开政策**
+>
+> 鉴于近期发生的恶性事件，**今后的开发分支将不再公开前沿模型权重，也不再公开未经特殊处理的原始权重。**
+
+[Levare v1 和 Composer v2 有什么区别？](docs/explanations/LEVARE_AND_COMPOSER_V2_ZH.md) · 两个模型族的共同设计、构思流程与改稿机制
+
 [Composer v2 架构说明：时间表示、训练与连续事件生成](docs/explanations/CHROMAI_COMPOSER_V2_ARCHITECTURE_AND_TIMING_ZH.md)
 
 [自回归音游谱面生成避坑指南](docs/explanations/AUTOREGRESSIVE_CHART_GENERATION_PITFALLS_ZH.md) · 从 Event 系列到 Composer v2 的实际故障与排查方法
