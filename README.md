@@ -145,6 +145,8 @@ python -m maichart.webui.server --host 127.0.0.1 --port 7860
 
 ### 3. 训练模型（自己从头训练或用个人谱面库微调）
 
+**[新模型训练工作流教程](docs/explanations/NEW_MODEL_TRAINING_WORKFLOW_ZH.md)** 涵盖 Levare 从全量训练到精选谱面微调的三个阶段，附约 30M–50M 和 200M 模型的 WebUI 参数，以及七种微调范围的用途。
+
 如果你想用自己的谱面数据集训练新模型，或在已有模型基础上微调（`finetune`）：
 
 1. **准备训练素材**：
