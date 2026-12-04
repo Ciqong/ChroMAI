@@ -4,9 +4,9 @@ from __future__ import annotations
 from collections import defaultdict
 from functools import lru_cache
 
-from maichart.event_timing import EventPoint, EventTempo, tokenize_event_timing
+from maichart.event_timing import EventPoint, EventTempo
 from maichart.generation.conflict_detector import ConflictReport
-from maichart.generation.event_compile import compile_event_points
+from maichart.generation.event_compile import render_event_cells
 from maichart.generation.miacode_native import analyze_inote, REFERENCE_COMMIT
 from maichart.generation.event_quality import parse_event_notes
 from maichart.generation.playability_policy import (
@@ -15,7 +15,6 @@ from maichart.generation.playability_policy import (
     validate_kind_modes,
     validate_tap_on_slide_threshold_ms,
 )
-from maichart.maidata import parse_maidata_metadata
 from maichart.notes import expand_compact_taps
 
 
@@ -39,24 +38,24 @@ def _analyze_exact(point_keys, tempo_keys, first, tap_on_slide_threshold_ms):
     if any(item.get("code") != "duplicate_button_head" for item in parsed.fatal_errors):
         raise ValueError("MiaCode 输入无法无损解析：" + str(parsed.fatal_errors[:3]))
     points = [EventPoint(p.beat, "/".join(_native_text(n) for n in p.notes)) for p in parsed.points]
-    text, _ = compile_event_points(points, tempo_changes=tempo, first=first)
-    inote = parse_maidata_metadata(text).fields["inote_5"]
-    # One comma cell per line gives an unambiguous event source anchor even
-    # across sparse rhythm grids and variable tempo. Durations are untouched.
-    timing = tokenize_event_timing(inote, tempo[0].bpm, first=first)
-    cells = ["".join(cell.raw.split()) for cell in timing]
+    # Judge exactly the same cells as the exporter. The renderer already knows
+    # the beat and text on each line, including empty bars and tempo changes.
+    # The user-facing export still performs its independent parser roundtrip.
+    _, _, _, rendered = render_event_cells(points, tempo)
+    beats, cells = zip(*rendered)
+    note_texts = {point.beat: point.note_text for point in points}
     return analyze_inote(
         ",\n".join(cells),
         first=first,
         tap_on_slide_threshold_ms=tap_on_slide_threshold_ms,
-    ), timing, cells
+    ), beats, cells, note_texts
 
 
 def detect_native_conflicts(points, tempo_changes, first, events, config):
     threshold_ms = validate_tap_on_slide_threshold_ms(
         getattr(config, "tap_on_slide_threshold_ms", 200.0))
     kind_modes = validate_kind_modes(getattr(config, "conflict_kind_modes", None))
-    raw, timing, cells = _analyze_exact(
+    raw, beats, cells, note_texts = _analyze_exact(
         tuple((str(p.beat), p.note_text) for p in points),
         tuple((str(t.beat), float(t.bpm)) for t in tempo_changes), float(first), threshold_ms)
     by_beat = defaultdict(list)
@@ -65,14 +64,16 @@ def detect_native_conflicts(points, tempo_changes, first, events, config):
 
     def locate(item):
         line, col = int(item.get("line", 0)), int(item.get("col", 0))
-        if not 1 <= line <= len(timing):
+        if not 1 <= line <= len(beats):
             return None
-        candidates = by_beat.get(timing[line - 1].beat, [])
+        candidates = by_beat.get(beats[line - 1], [])
+        if not candidates:
+            return None
         if len(candidates) == 1:
             return candidates[0]
         # Whole raw child spans include synthetic slide heads and all branches.
         text = cells[line - 1]
-        note_text = timing[line - 1].note_text
+        note_text = note_texts[beats[line - 1]]
         cursor = len(text) - len(note_text) if text.endswith(note_text) else 0
         note_start = cursor
         for event in candidates:

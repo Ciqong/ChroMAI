@@ -197,7 +197,10 @@ def estimate_memory(config, vocab, parameters, trainable, *, mode, requested_dev
     cuda_available = torch.cuda.is_available()
     xpu_available = training and hasattr(torch, 'xpu') and torch.xpu.is_available()
     device = requested_device
-    if device == 'auto':
+    if not training:
+        from maichart.composer_v2.inference_runtime import generation_device
+        device = generation_device(requested_device, inference_backend, cuda_available)
+    elif device == 'auto':
         device = 'cuda' if cuda_available else 'xpu' if xpu_available else 'cpu'
     audio_cuda = config.audio_backend == 'mert' and (
         audio_device == 'cuda' or audio_device == 'auto' and cuda_available and (training or device == 'cuda'))
@@ -206,6 +209,8 @@ def estimate_memory(config, vocab, parameters, trainable, *, mode, requested_dev
     capability = cuda['capability'] if cuda else None
     scope = checkpointing_scope(activation_checkpointing, device, total) if training else 'off'
     precision = requested_precision if training else 'fp32'
+    if not training and inference_backend == 'cpu-int8':
+        precision = 'int8/fp32'
     if precision == 'auto':
         precision = 'bf16' if device == 'xpu' or capability is not None and capability >= 8 else 'fp32'
     if training and requested_precision == 'auto' and device == 'cuda' and capability is None:

@@ -566,6 +566,7 @@ class EventSampler(WindowSampler):
                 pieces.append(torch.as_tensor(values,device=self.device)[None])
             result['paired_music_features']=torch.cat(pieces,1)
         if step_clock is not None:
+            result['step_music_projections'] = {}
             self._step_music=(step_clock,result)
         return result
 
@@ -1615,6 +1616,7 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
     rank_mode = resolve_rank_policy(args)
     report['phrase_search']=dict(mode=phrase_mode,ranking_policy=rank_mode,lookahead_beats=float(phrase_beats),
         commit_beats=float(phrase_commit_beats),decisions=phrase_count,trials=phrase_trials,compute=phrase_compute,
+        commit_policy='scored_span' if getattr(args,'reuse_candidate_phrase',False) and candidate_count>1 and phrase_mode!='event' else 'rolling',
         scoring=('selected_attacks_and_relative_accents' if rank_mode=='music_flow_v1'
                  else 'selected_attacks_relative_accents_and_local_motion' if rank_mode=='music_plan_v1'
                  else 'grammar_likelihood_and_attack_support_with_comfort_veto'
@@ -1626,6 +1628,8 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
     if levare:
         report['phrase_search'].update(lookahead_beats=None, commit_beats=None,
                                        boundary_policy='acoustic_landmarks')
+    elif report['phrase_search']['commit_policy']=='scored_span':
+        report['phrase_search']['commit_beats']=None
     if phrase_mode!='event':report['candidate_policy']='continuous_phrase_'+phrase_mode
     report['intensity_curve']=dict(policy=dataset.intensity_policy,
         source='off' if dataset.intensity_policy=='off' else 'edited' if getattr(args,'intensity_curve',None) else 'model',
@@ -1667,5 +1671,5 @@ def _reference_report(policy,references,*,requested='auto',selection='model'):
 
 def _generation_settings(args,device):
     keys=('level','seed','temperature','top_p','action_temperature','action_top_p','onset_strength','reference_selection','reference_strength','recent_configuration_strength','intensity_curve','intensity_strength','intercept_tap_on_slide','tap_on_slide_threshold_ms','intercept_slide_head_tap','touch_reachability_policy','touch_cohold_radius','forward_feasibility','forward_tap_on_slide_ms','self_refine','candidates','phrase_search','phrase_rank_policy','phrase_beats','phrase_commit_beats','cpu_threads','device','cache_dir',
-        'window_retries','rollback_windows','exhaustion_policy','max_events','condition','radar_style_guidance','eos_suppression','recover_music_gaps','bpm','first','tempo_map','meter_map','tempo_detection','tempo_octave_policy','downbeat_alignment','record_candidate_probabilities','configuration_recovery','audio_device','inference_backend','intent_mode','intent_strength','intent_temperature','intent_top_p')
+        'window_retries','rollback_windows','exhaustion_policy','max_events','condition','radar_style_guidance','eos_suppression','recover_music_gaps','bpm','first','tempo_map','meter_map','tempo_detection','tempo_octave_policy','downbeat_alignment','record_candidate_probabilities','reuse_candidate_phrase','configuration_recovery','audio_device','inference_backend','intent_mode','intent_strength','intent_temperature','intent_top_p')
     return {**{key:getattr(args,key,None) for key in keys},'effective_device':str(device)}

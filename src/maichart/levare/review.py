@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from collections import Counter
+from copy import deepcopy
 from fractions import Fraction
 import hashlib
 import re
@@ -26,11 +27,31 @@ def _version(points):
     return digest.hexdigest()
 
 
-def _native_replay(points, new_guard, baseline=None):
-    guard = new_guard()
+def _native_replay(points, new_guard, baseline=None, *, snapshots=None, original=()):
+    # Snapshot only the original draft. Later edits may share less of it;
+    # compare actual events and the allowed conflicts before restoring a guard.
+    offset = 0
+    guard = None
     conflicts = {}
-    after = Fraction(-1)
-    for point in points:
+    if baseline is not None and snapshots:
+        common = 0
+        for current, prior in zip(points, original):
+            if (current.beat, current.note_text) != prior:
+                break
+            common += 1
+        offset = max((i for i in snapshots if i <= common), default=0)
+        if offset:
+            saved, existing = snapshots[offset]
+            if existing.keys() <= baseline.keys():
+                guard, conflicts = deepcopy(saved), dict(existing)
+            else:
+                offset = 0
+    if guard is None:
+        guard = new_guard()
+    after = points[offset - 1].beat if offset else Fraction(-1)
+    stride = max(64, (len(points) + 15) // 16)
+    for index in range(offset, len(points)):
+        point = points[index]
         if point.beat <= after:
             return None, conflicts
         if not guard.accepts(point):
@@ -53,6 +74,8 @@ def _native_replay(points, new_guard, baseline=None):
                 conflicts[signature] = (point, details)
         guard.commit(point)
         after = point.beat
+        if snapshots is not None and baseline is None and (index + 1) % stride == 0:
+            snapshots[index + 1] = (deepcopy(guard), dict(conflicts))
     return guard, conflicts
 
 
@@ -223,7 +246,9 @@ def review(points, guard, *, codec, song, tempo, end_beat, new_guard, inspect, i
     end = float(song.audio.duration_sec)
     cache = OrderedDict()
     seconds = [song.clock.at(point.beat) for point in points]
-    current_guard, native = _native_replay(points, new_guard)
+    original = tuple((point.beat, point.note_text) for point in points)
+    snapshots = {}
+    current_guard, native = _native_replay(points, new_guard, snapshots=snapshots)
     if current_guard is None:
         report['status'] = 'draft_replay_failed'
         return points, guard, report
@@ -313,7 +338,8 @@ def review(points, guard, *, codec, song, tempo, end_beat, new_guard, inspect, i
             if replays >= 4:
                 break
             transaction['native_replays'] = replays + 1
-            trial_guard, trial_native = _native_replay(candidate, new_guard, native)
+            trial_guard, trial_native = _native_replay(candidate, new_guard, native,
+                snapshots=snapshots, original=original)
             if trial_guard is None or reason == 'native_conflict' and len(trial_native) >= before_native:
                 continue
             score = (before_native - len(trial_native), sum(old_steps.values()) - sum(steps.values()),

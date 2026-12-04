@@ -95,6 +95,8 @@ def parser():
     result.add_argument('--intent-top-p', type=float, help='Levare eligible intent sampling mass (0 < p <= 1)')
     result.add_argument('--phrase-beats',type=float,default=GENERATION_DEFAULTS['phrase_beats'])
     result.add_argument('--phrase-commit-beats',type=float,default=GENERATION_DEFAULTS['phrase_commit_beats'])
+    result.add_argument('--reuse-candidate-phrase', action='store_true',
+                        help='Commit the selected, scored phrase before comparing new candidates')
     result.add_argument('--count', type=int, default=GENERATION_DEFAULTS['count'], help='Number of complete charts with independent consecutive seeds')
     result.add_argument('--configuration-recovery',action=argparse.BooleanOptionalAction,
                         default=GENERATION_DEFAULTS['configuration_recovery'],
@@ -108,7 +110,8 @@ def parser():
     from .acceleration import AUDIO_DEVICES
     result.add_argument('--audio-device', choices=AUDIO_DEVICES, default='auto',
                         help='MERT device; auto prefers CUDA, then OpenVINO Intel GPU/NPU, then CPU')
-    result.add_argument('--inference-backend', choices=('auto','torch','openvino-cpu','openvino-gpu'), default='auto',
+    from .inference_runtime import INFERENCE_BACKENDS
+    result.add_argument('--inference-backend', choices=INFERENCE_BACKENDS, default='auto',
                         help='auto uses validated CUDA graphs on NVIDIA or compares available CPU/OpenVINO backends')
     result.add_argument('--cpu-threads', type=int, default=GENERATION_DEFAULTS['cpu_threads'],
                         help='CPU operator threads per process; 0 automatically budgets across parallel charts')
@@ -156,7 +159,13 @@ def _sample(logits, allowed, generator, temperature, top_p):
         if token >= 0:
             return token
         raise ValueError('Nonfinite component logits')
-    if not valid:
+    if values.is_cuda:
+        # Let the host wait once, for the chosen token. Invalid rows still
+        # produce the diagnostic below instead of entering multinomial as NaNs.
+        cuda_generator = generator if generator is not None else torch.cuda.default_generators[values.device.index]
+        rng_offset = cuda_generator.get_offset()
+        values = torch.where(valid, values, 0.)
+    elif not valid:
         raise ValueError('Nonfinite component logits')
     probabilities = torch.softmax(values / temperature, dim=-1)
     probabilities, order = torch.sort(probabilities, descending=True)
@@ -164,7 +173,14 @@ def _sample(logits, allowed, generator, temperature, top_p):
     probabilities = probabilities * keep
     probabilities = probabilities / probabilities.sum()
     selected = torch.multinomial(probabilities, 1, generator=generator)
-    return int(allowed.gather(0,order.gather(0,selected)).item())
+    token = allowed.gather(0, order.gather(0, selected))
+    if values.is_cuda:
+        token = torch.where(valid, token, -1)
+    result = int(token.item())
+    if values.is_cuda and result < 0:
+        cuda_generator.set_offset(rng_offset)
+        raise ValueError('Nonfinite component logits')
+    return result
 
 
 def _device_batch(item, device):
@@ -426,12 +442,11 @@ def generate(args, *, model_override=None, payload_override=None, audio_store_ov
         getattr(args,'forward_tap_on_slide_ms',None))
     from .self_refine import validate_self_refine
     validate_self_refine(getattr(args,'self_refine','off'))
+    from .inference_runtime import configure_threads, generation_device
+    device = generation_device(args.device, getattr(args, 'inference_backend', 'auto'), torch.cuda.is_available())
     if args.device == 'cuda':
         from maichart.webui.startup_check import require_cuda
         require_cuda(torch)
-    device=args.device
-    if device=='auto':device='cuda' if torch.cuda.is_available() else 'cpu'
-    from .inference_runtime import configure_threads
     args.cpu_runtime=configure_threads(getattr(args,'cpu_threads',0),device,getattr(args,'cpu_parallelism',1))
     from .model import ComposerV2Config, build_model
     if args.temperature < 0 or not 0 < args.top_p <= 1:
@@ -531,6 +546,7 @@ def generate(args, *, model_override=None, payload_override=None, audio_store_ov
         model.load_state_dict(payload['model_state_dict'], strict=True)
     if hasattr(model,'hand_memory'):
         model.hand_qualified=tuple(payload.get('hand_memory_qualified',()))
+    del payload  # Standalone generation can release the source checkpoint mapping now.
     model = model.to(device).eval()
     from .inference_runtime import configure_model
     configure_model(model, args, device)

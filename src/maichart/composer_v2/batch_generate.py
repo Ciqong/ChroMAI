@@ -232,9 +232,8 @@ def generate_batch(args):
     if not checked['can_generate']:raise ValueError(checked['error'])
     if getattr(args, 'family', None) not in (None, checked['family']):
         raise ValueError('生成时选择的模型族与检查点不同')
-    device=args.device
-    if device=='auto':device='cuda' if torch.cuda.is_available() else 'cpu'
-    from .inference_runtime import configure_threads
+    from .inference_runtime import configure_threads, generation_device
+    device = generation_device(args.device, getattr(args, 'inference_backend', 'auto'), torch.cuda.is_available())
     cpu_runtime=configure_threads(args.cpu_threads,device,parallel)
     if device=='cuda':
         from maichart.webui.startup_check import require_cuda

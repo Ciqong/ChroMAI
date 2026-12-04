@@ -179,7 +179,11 @@ class HandPlan(nn.Module):
         self.end = codec.event_end_id
         self.at = codec.at_id
 
-    def forward(self, hidden, ids, start, state, mechanics=None, visible=None):
+    def history_step(self, inputs, state, start, position=None):
+        hidden, ids, visible = inputs
+        return self.forward(hidden, ids, start, state, visible=visible, position=position)[0]
+
+    def forward(self, hidden, ids, start, state, mechanics=None, visible=None, position=None):
         if mechanics is not None:
             hidden = torch.where(mechanics[:,None,None],hidden.detach(),hidden)
         observed = self.observe(hidden)
@@ -187,6 +191,8 @@ class HandPlan(nn.Module):
         if start:
             region = torch.maximum(region,state['region'][:,start-1,None])
         idx = torch.arange(1,1+ids.shape[1],device=ids.device)
+
+        absolute = idx + start if position is None else position
 
         def carry(rows, use, key):
             before = (state[key][:,start-1:start] if start else rows.new_zeros(len(rows),1,len(FIELDS)))
@@ -202,7 +208,7 @@ class HandPlan(nn.Module):
         if visible is None:
             visible = torch.ones_like(ids,dtype=torch.bool)
         def last_position(mask, key):
-            last = (mask*(idx+start)).cummax(1).values
+            last = (mask*absolute).cummax(1).values
             if start:
                 last = torch.maximum(last,state[key][:,start-1,None])
             if state is not None:
@@ -211,7 +217,7 @@ class HandPlan(nn.Module):
         opened = last_position(ids.eq(self.at),'opened')
         intact = opened > last_position(~visible,'masked')
         tap = intact & (opened>last_position(self.non_tap[ids],'other'))
-        touched=(self.pad[ids][...,None].eq(self.lane_numbers)*(idx+start)[:,None]).cummax(1).values
+        touched=(self.pad[ids][...,None].eq(self.lane_numbers)*absolute[:,None]).cummax(1).values
         if start:
             touched=torch.maximum(touched,state['pads'][:,start-1:start])
         if state is not None:

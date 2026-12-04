@@ -319,6 +319,7 @@ def estimate_parameters(handler, payload):
 
 def estimate_resources(handler, payload):
     from maichart.composer_v2.acceleration import AUDIO_DEVICES
+    from maichart.composer_v2.inference_runtime import INFERENCE_BACKENDS
     from .composer_v2_resources import estimate_memory
 
     mode = _choice(payload, 'mode', 'fresh', ('fresh', 'resume', 'finetune', 'generate'))
@@ -329,7 +330,7 @@ def estimate_resources(handler, payload):
         requested = dict(
             requested_device=_choice(payload, 'device', 'auto', ('auto', 'cpu', 'cuda')),
             audio_device=_choice(payload, 'audio_device', 'auto', AUDIO_DEVICES),
-            inference_backend=_choice(payload, 'inference_backend', 'auto', ('auto', 'torch', 'openvino-cpu', 'openvino-gpu')),
+            inference_backend=_choice(payload, 'inference_backend', 'auto', INFERENCE_BACKENDS),
             count=_integer(payload, 'count', GENERATION_DEFAULTS['count'], minimum=1),
             parallel=_integer(payload, 'parallel', GENERATION_DEFAULTS['parallel'], minimum=1),
         )
@@ -918,6 +919,12 @@ def prepare_generation(payload, *, runtime, inspections=None, preview=False):
         sequence_policy=checked.get('sequence_policy'),
         future_configuration_policy=(checked.get('model_config') or {}).get('future_configuration_policy','off'))
     settings.update(phrase_search=phrase_search, phrase_rank_policy=phrase_rank_policy)
+    reuse_phrase = payload.get('reuse_candidate_phrase', False)
+    if type(reuse_phrase) is not bool:
+        raise ValueError('整段采用选中的写法须为布尔值')
+    settings['reuse_candidate_phrase'] = reuse_phrase
+    if reuse_phrase:
+        args.append('--reuse-candidate-phrase')
     _arg(args, "--phrase-search", phrase_search)
     _arg(args, "--phrase-rank-policy", phrase_rank_policy)
     if family != LEVARE_V1_FAMILY:
@@ -1063,10 +1070,12 @@ def prepare_generation(payload, *, runtime, inspections=None, preview=False):
     settings["device"]=_choice(payload,"device","auto",{"auto","cuda","cpu"})
     _arg(args,"--device",settings["device"])
     from maichart.composer_v2.acceleration import AUDIO_DEVICES
-    for key, choices in (('audio_device',set(AUDIO_DEVICES)),
-                         ('inference_backend',{'auto','torch','openvino-cpu','openvino-gpu'})):
+    from maichart.composer_v2.inference_runtime import INFERENCE_BACKENDS
+    for key, choices in (('audio_device',set(AUDIO_DEVICES)), ('inference_backend', INFERENCE_BACKENDS)):
         settings[key]=_choice(payload,key,'auto',choices)
         _arg(args,'--'+key.replace('_','-'),settings[key])
+    if settings['inference_backend'] == 'cpu-int8' and settings['device'] == 'cuda':
+        raise ValueError('CPU 快速模式需要将写谱设备设为自动或 CPU。')
     settings.update(bpm=None,first=None)
     if payload.get("first") not in {None, ""}:
         settings["first"]=_float(payload,"first",0.)

@@ -473,10 +473,13 @@ def _trial_search(sampler, target, prefix, guard, primary, *, args, song, tempo,
             selected = count
             eligible.append(count)
     queued = []
+    # A recovery trial has its own evidence window. Preserve that decision boundary.
+    reuse_span = count > 1 and recovery_sampler is None and getattr(args, 'reuse_candidate_phrase', False)
     if selected is not None:
         rows = trials[selected]['rows']
         for row, (expected_guard, checked_guard) in zip(rows, trials[selected]['guard_chain']):
-            if queued and row[0].beat > start + commit:
+            beyond = row[0].beat >= stop if reuse_span else row[0].beat > start + commit
+            if queued and beyond:
                 break
             queued.append(CheckedEvent(*row, expected_guard=expected_guard, checked_guard=checked_guard))
     all_vetoed = bool(
@@ -487,6 +490,7 @@ def _trial_search(sampler, target, prefix, guard, primary, *, args, song, tempo,
     evidence = dict(start_beat=str(start), end_beat=str(stop),
                     start_sec=float(song.clock.at(start)), end_sec=float(song.clock.at(stop)),
                     selected=selected,mode=mode,ranking_policy=policy,
+                    commit_policy='scored_span' if reuse_span else 'rolling', queued_events=len(queued),
                     selection_basis=('preserve_primary_rest' if preserve_primary_rest
                                      else 'configuration_recovery' if recovery_evidence and recovery_evidence['used_alternative']
                                      else 'ranked_trials' if selected is not None else 'event_fallback'),

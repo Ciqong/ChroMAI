@@ -49,44 +49,9 @@ def exact_divisions(start, target, *, player_compatible=False):
         start += Fraction(4, division)
 
 
-def compile_event_points(
-    points: Iterable[EventPoint],
-    *,
-    tempo_changes: Iterable[EventTempo] | None = None,
-    bpm: float = 120.0,
-    first: float = 0.0,
-    end_beat: Fraction | None = None,
-    title: str = "",
-    level: str = "13",
-    difficulty: int = 5,
-    artist: str = "",
-    designer: str = "",
-    tail_step: Fraction = Fraction(1, 4),
-    strict_notes: bool = False,
-    build_ir: bool = True,
-    explicit_taps: bool = False,
-    player_compatible: bool = False,
-) -> tuple[str, ChartIR | None]:
-    """Compile a full Maidata document and verify its exact event roundtrip.
-
-    Each EventPoint is one whole comma-delimited note group. Duplicate heads
-    inside that group are preserved; two EventPoints at the same beat are
-    rejected because their individual raw strings cannot roundtrip separately.
-    Arbitrary positive integer grids are allowed. An omitted end leaves one
-    tail_step after the last note or tempo anchor, without inferring durations.
-    strict_notes rejects the whole chart on any unsupported note token.
-    Set build_ir=False for text-only consumers; exact roundtrip verification
-    still runs.
-    """
-
-    bpm = _finite_number(bpm, "bpm", positive=True)
-    first = _finite_number(first, "first")
-    if isinstance(difficulty, bool) or not isinstance(difficulty, int) or difficulty not in range(1, 7):
-        raise ValueError("difficulty must be an integer from 1 to 6.")
-    for name, value in (("title", title), ("artist", artist), ("level", level), ("designer", designer)):
-        if "\n" in value or "\r" in value:
-            raise ValueError(f"{name} must be a single-line Maidata field.")
-
+def render_event_cells(points, tempo_changes, *, bpm=120., end_beat=None,
+                       tail_step=Fraction(1, 4), explicit_taps=False, player_compatible=False):
+    """Render exact comma cells, retaining their beat for native diagnostic source mapping."""
     if explicit_taps:
         points = (EventPoint(p.beat, "/".join(child for atom in _split_top_level_slashes(p.note_text)
                                               for child in expand_compact_taps(atom))) for p in points)
@@ -152,6 +117,52 @@ def compile_event_points(
             rendered.append((beat, prefix + by_beat.get(beat, "")))
     end_prefix = "".join(f"({_format_number(change.bpm)})" for change in tempos.get(end, []))
     rendered.append((end, end_prefix + "E"))
+
+    return events, changes, end, rendered
+
+
+def compile_event_points(
+    points: Iterable[EventPoint],
+    *,
+    tempo_changes: Iterable[EventTempo] | None = None,
+    bpm: float = 120.0,
+    first: float = 0.0,
+    end_beat: Fraction | None = None,
+    title: str = "",
+    level: str = "13",
+    difficulty: int = 5,
+    artist: str = "",
+    designer: str = "",
+    tail_step: Fraction = Fraction(1, 4),
+    strict_notes: bool = False,
+    build_ir: bool = True,
+    explicit_taps: bool = False,
+    player_compatible: bool = False,
+) -> tuple[str, ChartIR | None]:
+    """Compile a full Maidata document and verify its exact event roundtrip.
+
+    Each EventPoint is one whole comma-delimited note group. Duplicate heads
+    inside that group are preserved; two EventPoints at the same beat are
+    rejected because their individual raw strings cannot roundtrip separately.
+    Arbitrary positive integer grids are allowed. An omitted end leaves one
+    tail_step after the last note or tempo anchor, without inferring durations.
+    strict_notes rejects the whole chart on any unsupported note token.
+    Set build_ir=False for text-only consumers; exact roundtrip verification
+    still runs.
+    """
+
+    bpm = _finite_number(bpm, "bpm", positive=True)
+    first = _finite_number(first, "first")
+    if isinstance(difficulty, bool) or not isinstance(difficulty, int) or difficulty not in range(1, 7):
+        raise ValueError("difficulty must be an integer from 1 to 6.")
+    for name, value in (("title", title), ("artist", artist), ("level", level), ("designer", designer)):
+        if "\n" in value or "\r" in value:
+            raise ValueError(f"{name} must be a single-line Maidata field.")
+
+    events, changes, end, rendered = render_event_cells(
+        points, tempo_changes, bpm=bpm, end_beat=end_beat, tail_step=tail_step,
+        explicit_taps=explicit_taps, player_compatible=player_compatible,
+    )
 
     parts: list[str] = []
     for index, (beat, text) in enumerate(rendered):

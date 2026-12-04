@@ -86,14 +86,16 @@ class DecoderRuntime:
                 inputs.extend(layer.song_memory(audio, memory))
         return inputs
 
-    def _ir(self, wrapper, inputs, ov):
+    def _model_directory(self, wrapper, ov):
         signature = hashlib.sha256()
         signature.update((EXPORT_VERSION + ov.__version__ + str(torch.__version__)).encode())
         signature.update(json.dumps(self.model.config.to_dict(), sort_keys=True).encode())
         for name, tensor in wrapper.state_dict().items():
             signature.update(name.encode())
-            signature.update(tensor.detach().contiguous().numpy().tobytes())
-        directory = self.cache_dir / signature.hexdigest()
+            signature.update(memoryview(tensor.detach().contiguous().numpy()).cast('B'))
+        return self.cache_dir / signature.hexdigest()
+
+    def _ir(self, directory, wrapper, inputs, ov):
         path = directory / 'model.xml'
         if not path.is_file():
             directory.parent.mkdir(parents=True, exist_ok=True)
@@ -123,7 +125,7 @@ class DecoderRuntime:
                 gc.collect()
             finally:
                 shutil.rmtree(temporary, ignore_errors=True)
-        return directory, ov.Core().read_model(path)
+        return self._ov_core.read_model(path)
 
     @staticmethod
     def _arrays(inputs):
@@ -197,12 +199,9 @@ class DecoderRuntime:
     def _select(self, inputs):
         import openvino as ov
         wrapper = DecoderStep(self.model.decoder).eval()
-        reference = tuple(wrapper(*inputs))
-        torch_run=self._torch_runner(inputs)
-        directory, ir = self._ir(wrapper, inputs, ov)
+        directory = self._model_directory(wrapper, ov)
         core = ov.Core()
         self._ov_core=core
-        self._gpu_ir,self._gpu_directory=ir,directory
         hardware=[]
         for device in core.available_devices:
             if device.split('.')[0] not in ('CPU','GPU'):
@@ -230,6 +229,10 @@ class DecoderRuntime:
             except (OSError,ValueError,KeyError,TypeError):
                 preferred=None
         else:preferred=self.requested
+        reference = tuple(wrapper(*inputs))
+        torch_run=self._torch_runner(inputs)
+        ir = self._ir(directory, wrapper, inputs, ov)
+        self._gpu_ir,self._gpu_directory=ir,directory
         measurements = {}
         candidates = {}
         thread_measurements = {}

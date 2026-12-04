@@ -148,6 +148,7 @@ function composerV2GenerationPayload(options={}) {
     tempo_detection:reference ? 'auto' : valueOrDefault('#v2GenerateTempoDetection','auto_local'),
     intercept_tap_on_slide:!!element('#v2GenerateInterceptTapOnSlide')?.checked,
     record_candidate_probabilities:!!element('#v2GenerateRecordCandidateProbabilities')?.checked,
+    reuse_candidate_phrase:!!element('#v2GenerateReuseCandidatePhrase')?.checked && !element('#v2GenerateReuseCandidatePhrase')?.disabled,
     cpu_threads:number('#v2GenerateCpuThreads',0,'CPU 计算线程',{min:0,integer:true}),
     cache_dir:valueOrDefault("#v2GenerateCacheDir","cache/chart_composer_v2"),max_events:number('#v2GenerateMaxEvents',0,'最大事件数',{min:0,integer:true}),
     condition,tempo_map:tempoMap,meter_map:valueOrDefault("#formGenerationMeterMap","").trim()?parseMeterMap("#formGenerationMeterMap"):null};
@@ -1958,6 +1959,7 @@ const GENERATION_PARAM_FIELDS = [
   "v2GenerateLevareReview", "v2GenerateConfigurationRecovery", "v2RadarStyleGuidance", "v2GenerateEosSuppression", "v2GenerateRecoverMusicGaps", "v2GenerateIntentMode",
   "v2GenerateIntentTemperature", "v2GenerateIntentTopP",
   "v2EvalManifest", "v2EvalLimitCharts", "v2EvalMaxBatches", "v2EvalTimingRollouts", "v2EvalCpuThreads", "v2EvalWindowSampling", "v2EvalCheckTrainingOverlap", "v2EvalWritingProbe", "v2EvalBatchManifest", "v2AuditInput",
+  "v2GenerateReuseCandidatePhrase",
   "v2GenerateRecordCandidateProbabilities", "v2GenerateTemperature", "v2GenerateTopP", "v2GenerateActionTemperature", "v2GenerateActionTopP", "v2GenerateOnsetStrength", "v2GenerateReferenceStrength", "v2GenerateRecentConfigurationStrength", "v2GenerateInterceptTapOnSlide", "v2GenerateTapOnSlideThresholdMs", "v2GenerateInterceptSlideHeadTap", "v2GenerateForwardFeasibility", "v2GenerateForwardTapOnSlideMs", "v2GenerateTouchReachabilityPolicy", "v2GenerateTouchCoholdRadius", "v2GenerateSelfRefine", "v2GenerateCandidates", "v2GenerateCount", "v2GenerateParallel", "v2GenerateWindowRetries", "v2GenerateDevice", "v2GenerateMaxEvents", "v2GenerateRollbackWindows", "v2GenerateExhaustionPolicy", "v2GenerateCpuThreads", "v2GenerateAutoFirst", "v2GenerateTempoDetection", "v2GeneratePhraseSearch", "v2GeneratePhraseBeats", "v2GeneratePhraseCommitBeats", "v2GeneratePhraseRankPolicy", "v2GenerateTempoOctavePolicy", "v2GenerateDownbeatAlignment",
   "tempoMode", "division",                                  // 节拍与时间轴
   "level", "conditionPreferenceStrength",                   // 等级基准与叠加偏好
@@ -2838,6 +2840,9 @@ function updateGenerationCapabilityControls() {
 }
 
 function updateV2BatchControls() {
+  const reuse=element('#v2GenerateReuseCandidatePhrase');
+  const search=element('#v2GeneratePhraseSearch');
+  if(reuse)reuse.disabled=!!search?.disabled || search?.value==='event' || Number(valueOrDefault('#v2GenerateCandidates',2))<=1;
   const rankSelect=element('#v2GeneratePhraseRankPolicy');
   if(rankSelect) {
     const searchDisabled=element('#v2GeneratePhraseSearch')?.disabled;

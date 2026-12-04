@@ -118,6 +118,57 @@ class _StepGraph:
         return self.output
 
 
+class _HistoryGraph:
+    """Replay one causal feature step. Only the previous row is an input.
+
+    Scratch holds two rows for the captured code. The full per-branch history
+    remains authoritative across speculative drafts, context refresh and rewind.
+    """
+    def __init__(self, function, inputs, state, start):
+        self.inputs = tuple(torch.empty_like(value) for value in inputs)
+        self.position = torch.empty(1, dtype=torch.long, device=inputs[0].device)
+        self.rows = {name: value.new_empty((1, 2, *value.shape[2:])) for name, value in state.items()}
+        self._load(inputs, state, start)
+        stream = torch.cuda.Stream(device=inputs[0].device)
+        current = torch.cuda.current_stream(inputs[0].device)
+        stream.wait_stream(current)
+        with torch.cuda.stream(stream):
+            # Eager execution uses the actual branch and absolute position. It
+            # may fill the next unused slot, just as the decoder validation does.
+            reference = dict(state)
+            expected = function(inputs, reference, start)
+            expected_rows = [reference[key][:, start:start+1].clone() for key in self.rows]
+            function(self.inputs, self.rows, 1, self.position)
+        current.wait_stream(stream)
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph, stream=stream):
+            self.output = function(self.inputs, self.rows, 1, self.position)
+        self.graph.replay()
+
+        def tensors(value):
+            return (value,) if isinstance(value, torch.Tensor) else tuple(value)
+        actual = (*tensors(self.output), *(pair[:, 1:2] for pair in self.rows.values()))
+        expected = (*tensors(expected), *expected_rows)
+        if not all(torch.allclose(a, b, rtol=2e-5, atol=2e-5) if a.is_floating_point()
+                   else torch.equal(a, b) for a, b in zip(actual, expected)):
+            raise ValueError('CUDA feature graph differs from the eager output or causal history')
+
+    def _load(self, inputs, state, start):
+        for dst, src in zip(self.inputs, inputs):
+            dst.copy_(src)
+        self.position.fill_(start + 1)
+        for name, pair in self.rows.items():
+            pair[:, :1].copy_(state[name][:, start-1:start])
+
+    def run(self, inputs, state, start):
+        from .spatial_history import DiskSpatialHistory
+        self._load(inputs, state, start)
+        self.graph.replay()
+        for name, pair in self.rows.items():
+            DiskSpatialHistory._remember(state, name, pair[:, 1:2], start)
+        return self.output
+
+
 class CudaDecoderRuntime:
     def __init__(self, layers):
         self.layers = layers
@@ -128,8 +179,23 @@ class CudaDecoderRuntime:
         self.owner_thread = threading.get_ident()
         self.stream = None
         self.failed = False
+        self.histories = {}
         self.report = dict(requested='auto', selected='torch', precision='fp32',
                            scope='single_token_decoder_layers', captures=0, replayed_steps=0)
+
+    def history_step(self, module, inputs, state, start):
+        if (self.failed or not state or not start or threading.get_ident() != self.owner_thread
+                or torch.is_autocast_enabled('cuda') or self.stream != torch.cuda.current_stream(inputs[0].device)):
+            return None
+        try:
+            if module not in self.histories:
+                self.histories[module] = _HistoryGraph(module.history_step, inputs, state, start)
+            graph = self.histories[module]
+            return graph.run(inputs, state, start) if graph is not None else None
+        except (RuntimeError, ValueError) as exc:
+            self.histories[module] = None
+            self.report.setdefault('history_fallbacks', {})[type(module).__name__] = str(exc)
+            return None
 
     def step(self, x, condition, beats, mask, audio, state, groups):
         if (self.failed or threading.get_ident() != self.owner_thread

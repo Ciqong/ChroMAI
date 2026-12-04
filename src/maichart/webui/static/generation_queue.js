@@ -14,6 +14,7 @@
     },
     "写法与候选": {
       count:"v2GenerateCount", parallel:"v2GenerateParallel", candidates:"v2GenerateCandidates", phrase_search:"v2GeneratePhraseSearch",
+      reuse_candidate_phrase:"v2GenerateReuseCandidatePhrase",
       phrase_rank_policy:"v2GeneratePhraseRankPolicy", phrase_beats:"v2GeneratePhraseBeats", phrase_commit_beats:"v2GeneratePhraseCommitBeats",
       self_refine:"v2GenerateSelfRefine", levare_review:"v2GenerateLevareReview", configuration_recovery:"v2GenerateConfigurationRecovery",
       reference_selection:"v2GenerateReferenceSelection", reference_strength:"v2GenerateReferenceStrength",
@@ -534,7 +535,7 @@
       if (input.type==="checkbox") input.checked=value;
       else input.value=value ?? "";
     }
-    const deferred = new Set(["parallel","phrase_rank_policy"]);
+    const deferred = new Set(["parallel","phrase_rank_policy","reuse_candidate_phrase"]);
     for (const [key,value] of Object.entries(values)) if (!deferred.has(key)) apply(key,value);
     updateV2BatchControls();
     for (const key of deferred) if (Object.hasOwn(values,key)) apply(key,values[key]);

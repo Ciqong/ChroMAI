@@ -476,6 +476,7 @@ class ComposerV2(nn.Module):
         self.output_bias=nn.Parameter(torch.zeros(codec.vocab_size))
         self._song_cache={}
         self._structured_weight_cache={}
+        self._index_positions = None
         if c.future_configuration_policy == 'ordered_future_v1':
             from .ordered_configuration import HORIZONS, TARGET_DIM
             # Training-only readout. Preserve all old initialization RNG and
@@ -575,6 +576,7 @@ class ComposerV2(nn.Module):
         return weight
     def _clear_inference_caches(self):
         self._song_cache.clear();self._structured_weight_cache.clear()
+        self._index_positions = None
         runtime=getattr(self,'_decoder_runtime',None)
         if hasattr(runtime,'reset'):
             runtime.reset()
@@ -702,6 +704,27 @@ class ComposerV2(nn.Module):
             keep[:,0]=True;known=known&keep
         values=values*known
         return self.condition(values)+self.condition_missing((~known).float())
+    def _music_projections(self, batch, cache, beats, start, saved):
+        # The sampler owns saved for one beat, one reference view and one draft.
+        # These inputs do not change while the decoder spells that note.
+        if saved is not None and 'beat_position' in saved:
+            return saved
+        values = {} if saved is None else saved
+        values['beat_position'] = positions(beats, self.config.d_model)
+        if hasattr(self, 'paired_music'):
+            offset = int(batch.get('paired_music_start', 0))
+            values['paired'] = self.paired_music(batch['paired_music_features'][:,start-offset:].float())
+        if hasattr(self, 'phase_position'):
+            from .rhythm_structure import phase_features
+            values['phase'] = self.phase_position(phase_features(beats, self.phase_harmonics))
+            values['trust'] = self.reference_trust(batch['reference_trust'].float())
+        if hasattr(self, 'reference_evidence') and batch.get('reference_evidence') is not None:
+            offset = int(batch.get('reference_evidence_start', 0))
+            values['reference'] = self.reference_evidence(batch['reference_evidence'][:,start-offset:].float())
+        if hasattr(self, 'intensity'):
+            values['curve'] = self.intensity(cache['curve_context'], batch, start=start)
+        return values
+
     def decode(self,batch,cache,*,incremental=True,return_future_hidden=False,decision_positions=None,button_queries=None,
                use_spatial_history=True):
         ids=batch['input_ids'];length=ids.size(1)
@@ -711,19 +734,35 @@ class ComposerV2(nn.Module):
             state={'length':0,'layers':[{} for _ in self.decoder]}
         start=state['length'] if use_cache else 0
         value=ids[:,start:];beats=batch['token_beats'][:,start:]
-        index=torch.arange(start,length,device=ids.device)[None].expand_as(value)
+        single = use_cache and value.numel() == 1 and batch.get('single_step_clock') is not None
+        # Avoid rebuilding sine/cosine and transferring a tile index for every component.
+        if use_cache and length <= self.config.max_tokens:
+            if self._index_positions is None or self._index_positions.size(0) < length:
+                capacity = min(self.config.max_tokens, max(64, 1 << (length-1).bit_length()))
+                grid = torch.arange(capacity, device=ids.device)
+                self._index_positions = positions(grid, self.config.d_model)
+            index_position = self._index_positions[None,start:length]
+        else:
+            index = torch.arange(start,length,device=ids.device)[None].expand_as(value)
+            index_position = positions(index,self.config.d_model)
+        saved = batch.get('step_music_projections') if single else None
+        music = self._music_projections(batch, cache, beats, start, saved)
         structured=hasattr(self,'phase_position')
         weight=self.token_weight() if structured else self.embedding.weight
         x=(F.embedding(value,weight,padding_idx=self.codec.pad_id) if structured else self.embedding(value))*math.sqrt(self.config.d_model)
-        x=x+positions(index,self.config.d_model)+positions(beats,self.config.d_model)
+        x=x+index_position+music['beat_position']
         if self.config.family == 'levare_v1':
             x = self.read_intentions(x, beats, batch, cache, start)
         writing_tiles=None
         if hasattr(self,'paired_music'):
-            offset=int(batch.get('paired_music_start',0))
-            x=x+self.paired_music(batch['paired_music_features'][:,start-offset:].float())
+            x=x+music['paired']
             tiles=batch['tile_ids_cpu']
-            indices=torch.tensor([row[start:] for row in tiles],device=x.device,dtype=torch.long)
+            if single:
+                if 'tile_index' not in music:
+                    music['tile_index'] = torch.full_like(value, tiles[0][start])
+                indices = music['tile_index']
+            else:
+                indices=torch.tensor([row[start:] for row in tiles],device=x.device,dtype=torch.long)
             writing_tiles=indices
             preview=cache['entry_context'][indices.clamp_min(0)]
             x=x+preview*(self.entry_query_tokens[value] & indices.ge(0))[...,None]
@@ -731,10 +770,9 @@ class ComposerV2(nn.Module):
             starts=torch.tensor([float(s) for s in batch.get('start_beat',[0.]*ids.size(0))],device=ids.device)
             x=x+positions(beats+starts[:,None],self.config.d_model)
         if structured:
-            from .rhythm_structure import phase_features
             # Sub-beat phase of each token's clock, its stream region (carry,
             # history, aligned reference, target) and the reference trust.
-            x=x+self.phase_position(phase_features(beats,self.phase_harmonics))
+            x=x+music['phase']
             codes=self.segment_code.index_select(0,value.flatten()).reshape_as(value)
             if start and 'last_segment' in state:
                 segment=torch.maximum(codes.cummax(1).values,state['last_segment'][:,None])
@@ -743,16 +781,15 @@ class ComposerV2(nn.Module):
             else:segment=codes.cummax(1).values
             if use_cache:state['last_segment']=segment[:,-1]
             x=x+self.segment(segment)
-            trust=self.reference_trust(batch['reference_trust'].float())
+            trust=music['trust']
             x=x+trust[:,None,:]*(segment==3)[...,None].to(trust.dtype)
-        if hasattr(self,'reference_evidence'):
-            evidence=batch.get('reference_evidence')
-            if evidence is not None:
-                offset=int(batch.get('reference_evidence_start',0))
-                x=x+self.reference_evidence(evidence[:,start-offset:].float())
-        if hasattr(self,'intensity'):
-            x=x+self.intensity(cache['curve_context'],batch,start=start)
+        if 'reference' in music:
+            x=x+music['reference']
+        if 'curve' in music:
+            x=x+music['curve']
         step_token=batch.get('single_step_token') if use_cache and value.numel()==1 else None
+        runtime=getattr(self,'_decoder_runtime',None)
+        history_step = getattr(runtime, 'history_step', None) if single and value.is_cuda else None
         edit_inputs = cache.get('edit_input_features')
         rim_features=None
         if use_spatial_history and hasattr(self, 'spatial_history'):
@@ -760,13 +797,21 @@ class ComposerV2(nn.Module):
                 spatial_context, rim_features = edit_inputs['disk']
             else:
                 spatial_state=state.setdefault('spatial', {}) if use_cache else None
-                frame=self.spatial_history.scan(value,beats,batch['token_mask'][:,start:],
-                                                start=start,state=spatial_state)
+                visible = batch['token_mask'][:,start:]
+                captured = history_step(self.spatial_history, (value, beats, visible), spatial_state, start) if history_step else None
+                if captured is None:
+                    frame=self.spatial_history.scan(value,beats,visible,start=start,state=spatial_state)
                 spatial_context = None
                 if step_token not in self.spatial_history.timing_only_ids:
-                    single_cpu=use_cache and value.device.type=='cpu' and value.numel()==1
-                    spatial_context,rim_features=self.spatial_history.features(frame,beats,single_cpu=single_cpu,
-                        context_only=step_token is not None and step_token not in self.spatial_history.rim_kind_ids)
+                    context_only = step_token is not None and step_token not in self.spatial_history.rim_kind_ids
+                    if captured is not None:
+                        spatial_context, rim_features = captured
+                        if context_only:
+                            rim_features = None
+                    else:
+                        single_cpu=use_cache and value.device.type=='cpu' and value.numel()==1
+                        spatial_context,rim_features=self.spatial_history.features(frame,beats,single_cpu=single_cpu,
+                            context_only=context_only)
                 if edit_inputs is not None:
                     edit_inputs['disk'] = spatial_context, rim_features
             if spatial_context is not None:
@@ -782,9 +827,8 @@ class ComposerV2(nn.Module):
                         and length-start==1 and tiles[0][start]>=0 else query_groups(tiles,start,ids.device))
                 if edit_inputs is not None:
                     edit_inputs['groups'] = groups
-        runtime=getattr(self,'_decoder_runtime',None)
-        accelerated=(runtime.step(x,condition,beats,batch['token_mask'],cache,state,groups)
-                     if runtime is not None and use_cache else None)
+        step = getattr(runtime, 'step', None) if use_cache else None
+        accelerated = step(x,condition,beats,batch['token_mask'],cache,state,groups) if step else None
         if accelerated is not None:
             x=accelerated
         else:
@@ -802,7 +846,8 @@ class ComposerV2(nn.Module):
                     if torch.is_autocast_enabled(x.device.type):
                         song = song.to(torch.get_autocast_dtype(x.device.type))
                 beat_geometry = cache['local_mask'][tiles], local, song
-            for i,layer in enumerate(self.decoder):
+            layers = getattr(runtime, 'decoder_layers', self.decoder) if use_cache else self.decoder
+            for i,layer in enumerate(layers):
                 x=self._training_block(layer,x,condition,batch['token_mask'],beats,cache,
                     beat_geometry=beat_geometry,
                     auxiliary=batch.get('levare_auxiliary_decode', False) or batch.get('levare_preference_writer', False),
@@ -824,8 +869,12 @@ class ComposerV2(nn.Module):
         hand_bias=None
         if hasattr(self,'hand_plan'):
             hand_state=state.setdefault('hand',{}) if use_cache else None
-            hand_bias,planned,observed=self.hand_plan(normalized,value,start,hand_state,batch.get('mechanics_rows'),
-                                                        batch['token_mask'][:,start:])
+            mechanics = batch.get('mechanics_rows')
+            visible = batch['token_mask'][:,start:]
+            if history_step and mechanics is None:
+                hand_bias = history_step(self.hand_plan, (normalized, value, visible), hand_state, start)
+            if hand_bias is None:
+                hand_bias,planned,observed=self.hand_plan(normalized,value,start,hand_state,mechanics,visible)
             if 'hand_positions' in batch and not use_cache:
                 cache['hand_prediction']=(planned,observed)
             if hasattr(self,'hand_memory'):
