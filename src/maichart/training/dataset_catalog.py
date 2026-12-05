@@ -51,12 +51,12 @@ def _replace_file(temporary, path):
             time.sleep(.02 * (attempt + 1))
 
 
-def _write_json(path: Path, payload: dict[str, Any]) -> None:
+def _write_json(path: Path, payload: dict[str, Any], *, default=None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=path.stem + "_", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as output:
-            json.dump(payload, output, ensure_ascii=False, indent=2)
+            json.dump(payload, output, ensure_ascii=False, indent=2, default=default)
         _replace_file(temporary, path)
     finally:
         if Path(temporary).exists():

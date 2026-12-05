@@ -28,11 +28,10 @@ def _digest(path):
 
 
 def _write(path, report):
+    from maichart.training.dataset_catalog import _write_json
     report['elapsed_sec'] = max(0., time.time() - report.setdefault('started_unix', time.time()))
     report['progress'] = batch_fraction(report)
-    temporary=path.with_suffix('.tmp')
-    temporary.write_text(json.dumps(report,ensure_ascii=False,indent=2,default=str),encoding='utf-8')
-    temporary.replace(path)
+    _write_json(path, report, default=str)
 
 
 def _emit(report, index):

@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
 import wave
 
 import numpy as np
@@ -12,9 +13,69 @@ import torch
 
 from maichart.composer_v2.model import ComposerV2Config, build_model
 from maichart.composer_v2.stream_data import collate_stream
+from maichart.levare import cache as levare_cache
 from maichart.levare.data import ACTION_ROLES, LevareDataset, _select_changes
 from maichart.levare.sections import acoustic_sections
 from maichart.levare.selection import choose_actions
+
+
+def check_derived_cache(root):
+    expected = np.arange(4)
+    args = (root, 'evidence', {'song': 'sample'})
+
+    def valid(arrays):
+        return np.array_equal(arrays.get('indices'), expected)
+
+    def build():
+        return {'indices': expected}
+
+    def rebuild_unexpectedly():
+        raise AssertionError('a valid cache hit must skip the builder')
+
+    result = levare_cache.read_or_build(*args, build, valid)
+    assert valid(result)
+    destination, = root.rglob('*.npz')
+    assert valid(levare_cache.read_or_build(*args, rebuild_unexpectedly, valid))
+    destination.unlink()
+
+    def build_while_another_writer_finishes():
+        np.savez(destination, indices=expected)
+        return build()
+
+    denied = PermissionError('destination is open in another process')
+    denied.winerror = 5
+    with patch.object(levare_cache.os, 'replace', side_effect=denied):
+        result = levare_cache.read_or_build(*args, build_while_another_writer_finishes, valid)
+    assert valid(result)
+    assert valid(levare_cache.read_or_build(*args, rebuild_unexpectedly, valid))
+    assert not list(root.rglob('*.tmp'))
+
+    destination.unlink()
+    replace = levare_cache.os.replace
+    attempts = 0
+
+    def temporarily_locked(source, target):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise denied
+        replace(source, target)
+
+    with patch.object(levare_cache.os, 'replace', side_effect=temporarily_locked):
+        assert valid(levare_cache.read_or_build(*args, build, valid))
+    assert attempts == 2
+    assert valid(levare_cache.read_or_build(*args, rebuild_unexpectedly, valid))
+    assert not list(root.rglob('*.tmp'))
+
+    np.savez(destination, indices=np.array([-1]))
+    with patch.object(levare_cache.os, 'replace', side_effect=denied):
+        try:
+            levare_cache.read_or_build(*args, build, valid)
+        except PermissionError as error:
+            assert error.winerror == 5
+        else:
+            raise AssertionError('publication failed with no valid cache')
+    assert not list(root.rglob('*.tmp'))
 
 
 def check_curve_edits(song):
@@ -68,6 +129,7 @@ def check_curve_edits(song):
 
 def check(root):
     from maichart.composer_v2.defaults import resolve_musical_context
+    check_derived_cache(root / 'derived_cache_test')
     assert resolve_musical_context('auto', 0., sequence_policy='continuous_events_v1',
                                    parent_contract={}, resume=True, family='levare_v1') == ('off', 0.)
     sample_rate = 24000

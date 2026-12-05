@@ -1,5 +1,7 @@
 """Regression checks for candidate reuse, review replay and inference-only acceleration."""
 from fractions import Fraction
+import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -13,6 +15,32 @@ from maichart.composer_v2.generate import _new_guard
 from maichart.composer_v2.inference_runtime import CpuInt8Decoder, generation_device
 from maichart.event_timing import EventPoint, EventTempo
 from maichart.levare.review import _native_replay
+
+
+class BatchManifestTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'nt', 'Windows file sharing')
+    def test_polled_manifest_retries_and_preserves_last_complete_report(self):
+        from maichart.composer_v2.batch_generate import _write
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'batch.json'
+            report = {'count': 1, 'status': 'running', 'output': path}
+            _write(path, report)
+            report['status'] = 'completed'
+            with path.open(encoding='utf-8') as reader:
+                self.assertEqual(json.load(reader)['status'], 'running')
+                with patch('maichart.training.dataset_catalog.time.sleep', side_effect=lambda _: reader.close()) as retry:
+                    _write(path, report)
+                retry.assert_called_once()
+            published = json.loads(path.read_text(encoding='utf-8'))
+            self.assertEqual((published['status'], published['output']), ('completed', str(path)))
+
+            report['status'] = 'failed'
+            with path.open(encoding='utf-8'), patch('maichart.training.dataset_catalog.time.sleep'):
+                with self.assertRaises(PermissionError):
+                    _write(path, report)
+            self.assertEqual(json.loads(path.read_text(encoding='utf-8')), published)
+            self.assertEqual(list(Path(tmp).iterdir()), [path])
 
 
 class GenerationAccelerationTests(unittest.TestCase):
