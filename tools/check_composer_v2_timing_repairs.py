@@ -115,18 +115,26 @@ def check_detected_opening_clock(directory):
     times = np.arange(1500) / 100
     flux = np.zeros_like(times)
     flux[202] = 2.
-    info = dict(verified=True, seconds=2.008, all_silent=False)
+    # The decoded MP3 begins after the intended pulse. An independent beat
+    # fit still puts the entrance on the whole beat, without translating it
+    # to the exact first nonzero sample.
+    info = dict(verified=True, seconds=2.008163, all_silent=False)
     tempo = [EventTempo(F(0), 150.)]
-    corrected = opening_grid_adjustment(.38, 150., info, (times, flux))
-    assert corrected['beat'] == 4
+    def adjust(first, track=.394, values=flux):
+        return opening_grid_adjustment(first, 150., info, (times, values), tracked_first=track)
+
+    corrected = adjust(.38)
+    assert corrected['beat'] == 4 and corrected['first'] == .394
     clock = TempoClock(tempo, corrected['first'])
     origin_clock = TempoClock(tempo, -.002)
     zero_pad = dict(verified=True, seconds=0., all_silent=False)
     assert first_event_after(zero_pad, origin_clock, F(30), StreamCodec.fit(['1'])) >= 0
-    assert abs(clock.at(4) - info['seconds']) < 1e-10
+    assert abs(clock.at(4) - 1.994) < 1e-10
     points = [EventPoint(F(4), '1h[4:1]/5'), EventPoint(F(17, 4), '3')]
     codec = StreamCodec.fit(['1', '1h[4:1]'])
-    floor = first_event_after(info, clock, F(30), codec)
+    assert first_event_after(info, clock, F(30), codec) >= 4
+    floor = first_event_after(info, clock, F(30), codec, envelope=(times, flux))
+    assert floor == 3 + codec._phase_order[-1]
     time = codec._time(F(4))
     for index, token in enumerate(time):
         assert token in codec.time_choices(time[:index], floor, F(30))
@@ -136,9 +144,13 @@ def check_detected_opening_clock(directory):
     chart = parse_event_chart_text(path.read_text(encoding='utf8'), 5)
     assert chart.first == corrected['first'] and chart.tempo_changes == tempo and chart.points == points
     assert abs(clock.at(chart.points[1].beat) - clock.at(4) - .1) < 1e-12
-    assert opening_grid_adjustment(.32, 150., info, (times, flux)) is None
-    assert opening_grid_adjustment(.42, 150., info, (times, flux)) is None
-    assert opening_grid_adjustment(.38, 150., info, (times, np.zeros_like(flux))) is None
+    for first, tracked in ((.32, .394), (.42, .394), (.38, .420), (.38, .382), (.38, None)):
+        assert adjust(first, track=tracked) is None
+    assert adjust(.38, values=np.zeros_like(flux)) is None
+    assert first_event_after(info, clock, F(30), codec, envelope=(times, np.zeros_like(flux))) >= 4
+    assert first_event_after(info, TempoClock(tempo, .38), F(30), codec, envelope=(times, flux)) >= 4
+    assert first_event_after(info, TempoClock(tempo, .396), F(30), codec, envelope=(times, flux)) < 4
+    assert first_event_after(info, TempoClock(tempo, 3.), F(30), codec, envelope=(times, flux)) == -1
 
 
 def check_active_opening_gap():

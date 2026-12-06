@@ -444,6 +444,7 @@ def resolve_timing(audio_path, cache_dir, bpm=None, first=None, tempo_map=None, 
                 report['warnings'].append('检测到局部脉冲速度变化，可能是真实变速或拍层切换；这些候选尚未自动应用，请核对时间轴。')
             if report['global_fit_coverage'] < .65:
                 report['warnings'].append('恒速拟合的一致性偏低，可能存在变速、细分拍或漏拍；请核对 BPM 与半速／倍速候选。')
+        phase_bpm = tempo[0].bpm
         phase, diagnostics = _phase(beats, tempo)
         report.update(diagnostics, detected_phase_first=phase)
         if report['phase_fit_coverage'] < .65:
@@ -522,7 +523,13 @@ def resolve_timing(audio_path, cache_dir, bpm=None, first=None, tempo_map=None, 
             from .leading_silence import inspect_pcm, opening_grid_adjustment
             silence = inspect_pcm(path)
             report['leading_silence'] = silence
-            adjustment = opening_grid_adjustment(effective_first, tempo[0].bpm, silence, envelope)
+            # Reuse the original beat-fit intercept only when the two BPMs
+            # describe essentially the same pulse over the observed song.
+            drift = np.ptp(beats) * abs(tempo[0].bpm / phase_bpm - 1.)
+            track_supported = (report['first_source'] == 'acoustic_refined_phase'
+                               and report['phase_fit_coverage'] >= .65 and drift <= .020)
+            adjustment = opening_grid_adjustment(effective_first, tempo[0].bpm, silence, envelope,
+                                                 tracked_first=phase if track_supported else None)
             if adjustment is not None:
                 effective_first = adjustment['first']
                 report.update(first_source='opening_grid_alignment', opening_grid_alignment=adjustment)

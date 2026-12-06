@@ -932,7 +932,8 @@ def generate_continuous(model,audio,audio_path,tempo,first,timing_report,conditi
     from .leading_silence import first_event_after
     codec = model.codec
     silence = timing_report.get('leading_silence', {})
-    song.first_event_after = first_event_after(silence, clock, end, codec)
+    song.first_event_after = first_event_after(silence, clock, end, codec,
+        envelope=(audio.mel_times_sec, audio.mel[:, 96]) if silence.get('seconds', 0.) > 0. else None)
     guidance_requested=getattr(args,'radar_style_guidance',False)
     if guidance_requested:
         from .condition_guidance import ConditionGuidance, KEYS
