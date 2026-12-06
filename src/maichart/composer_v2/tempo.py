@@ -116,7 +116,9 @@ def _acoustic(path, cache_dir, digest):
 def _detect(path, cache_dir, device):
     from maichart.composer.structure_backend import backend_identity
     digest = _digest(path)
-    primary = backend_identity('auto', refresh=True)
+    primary = backend_identity('auto', refresh=True, recover_timing=True)
+    recovery = primary.pop('beat_this_recovery', None)
+    recovery_report = {'beat_this_recovery': recovery} if recovery is not None else {}
     try:
         acoustic_version = importlib.metadata.version('librosa')
     except importlib.metadata.PackageNotFoundError:
@@ -125,6 +127,8 @@ def _detect(path, cache_dir, device):
         package_version=acoustic_version, waveform_policy='native_mono_float32_v1')
     identities = [primary, acoustic] if primary['name'] == 'beat_this_raw_logits_v1' else [acoustic]
     failures = [] if len(identities) == 2 else [primary.get('fallback', 'BeatThis unavailable')]
+    if recovery is not None and recovery['status'] in ('failed', 'disabled'):
+        failures.append(recovery['reason'])
     for identity in identities:
         key = hashlib.sha256(json.dumps(dict(policy=POLICY, audio_sha256=digest,
             backend=identity), sort_keys=True).encode()).hexdigest()
@@ -133,7 +137,7 @@ def _detect(path, cache_dir, device):
             try:
                 payload = json.loads(cached.read_text(encoding='utf-8'))
                 beats = _validate_beats(payload['beat_times_sec'])
-                return beats, dict(payload['diagnostics'], cache_hit=True, fallback_reasons=failures)
+                return beats, dict(payload['diagnostics'], cache_hit=True, fallback_reasons=failures, **recovery_report)
             except (OSError, ValueError, KeyError, TypeError):
                 pass
         try:
@@ -154,7 +158,7 @@ def _detect(path, cache_dir, device):
                 finally:
                     if os.path.exists(temporary):
                         os.unlink(temporary)
-            return beats, dict(report, cache_hit=False, fallback_reasons=failures)
+            return beats, dict(report, cache_hit=False, fallback_reasons=failures, **recovery_report)
         except (ImportError, OSError, RuntimeError, ValueError) as exc:
             failures.append(identity['name'] + ': ' + type(exc).__name__ + ': ' + str(exc))
             if identity is acoustic and isinstance(exc, ImportError):
@@ -433,6 +437,8 @@ def resolve_timing(audio_path, cache_dir, bpm=None, first=None, tempo_map=None, 
     if tempo is None or manual_first is None:
         beats, detected = _detect(path, cache_dir, device)
         report.update(detected)
+        if detected.get('backend', {}).get('name') == 'librosa_flux_dynamic_bpm_v2':
+            report['warnings'].append('Beat This 不可用，已使用备用节拍检测。若首拍偏移，可从参考谱导入 BPM 和首拍。')
         if tempo is None:
             measured, diagnostics = _global_fit(beats)
             report.update(diagnostics, detected_global_bpm=measured,

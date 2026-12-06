@@ -383,6 +383,13 @@ if ($Cpu) {
 $LaunchStage = "MiaCode reference check"
 & $Python -c "from maichart.generation.miacode_native import ensure_available; ensure_available(); print('MiaCode Python judge: ready (no DLL or Qt required)')"
 if ($LASTEXITCODE -ne 0) { Fail "MiaCode Python judge/reference data failed verification. Restore the project package; no native build is required." }
+if ($NoInstall) {
+    $env:MAICHART_BEAT_THIS_OFFLINE = "1"
+} elseif (-not $CheckOnly) {
+    $LaunchStage = "optional beat detector setup"
+    & $Python -m maichart.webui.startup_check --prepare-timing
+    if ($LASTEXITCODE -ne 0) { Write-Warning "Beat This setup could not finish. Backup timing is available." }
+}
 $startupLock.ReleaseMutex()
 $startupLock.Dispose()
 if ($CheckOnly) {

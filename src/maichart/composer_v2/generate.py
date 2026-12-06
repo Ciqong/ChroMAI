@@ -707,7 +707,7 @@ def prepare_inputs(args,config,device,audio_store_override=None):
         args.cache_dir,backend=config.audio_backend,model_path=config.mert_model,
         device=audio_runtime(getattr(args,'audio_device','auto'),device))
     try:
-        progress.update(force=True,stage='preparing_audio')
+        progress.update(force=True,stage='preparing_audio',timing_backend=timing_report.get('backend', {}).get('name'))
         store.prepare(audio_path)
         audio=store.load(audio_path)
     finally:

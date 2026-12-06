@@ -41,6 +41,8 @@ intel-acceleration = [
   "openvino>=2026.0,<2027"
 ]
 composer-v2-music = [
+  "beat-this==1.1.0",
+  "filelock>=3",
   "librosa>=0.10.2",
   "soxr>=0.3.2",
   "audioread>=2.1.9",

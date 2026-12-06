@@ -204,6 +204,8 @@ def _preparation(args,config,device,report,manifest):
     from .generate import prepare_inputs
     def update(data):
         report['stage']=data['stage']
+        if data.get('timing_backend'):
+            report['timing_backend'] = data['timing_backend']
         _write(manifest,report);_emit(report,0)
     with progress_scope(args, GenerationProgress(args.seed,index=0,count=report['count'],emit=update)) as progress:
         progress.update(stage='preparing_audio',force=True)

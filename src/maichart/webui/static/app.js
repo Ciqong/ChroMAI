@@ -358,12 +358,15 @@ function v2EvaluationSummary(task) {
 function composerV2CompletionMessage(task) {
   const batch=task.result?.composer_v2_batch;
   const label = composerFamilyLabel(task.result?.model_family);
+  const fallbackMessage = "Beat This 不可用，本次使用备用节拍检测。首拍如有偏移，可从参考谱导入时间轴。";
   if(batch && Array.isArray(batch.charts)) {
     const conflicts=batch.charts.filter(x=>x.status==='completed').reduce((sum,x)=>sum+Number(x.accepted_with_conflicts_count||0),0);
     const gapRetries=batch.charts.reduce((sum,x)=>sum+Number(x.music_gap_retries||0),0);
-    return `${label} 批量生成结束：成功 ${batch.completed}/${batch.count} 张${batch.failed?`，失败 ${batch.failed} 张（详见批量报告）`:''}${conflicts?`，共放行 ${conflicts} 个冲突事件`:''}${gapRetries?`，长空白重采 ${gapRetries} 次`:''}。顶部预览可逐张切换，输出位于各自的 seed 目录；仍需试听与游玩检查。`;
+    const fallback = batch.timing_backend === 'librosa_flux_dynamic_bpm_v2' ? fallbackMessage : '';
+    return `${label} 批量生成结束：成功 ${batch.completed}/${batch.count} 张${batch.failed?`，失败 ${batch.failed} 张（详见批量报告）`:''}${conflicts?`，共放行 ${conflicts} 个冲突事件`:''}${gapRetries?`，长空白重采 ${gapRetries} 次`:''}。${fallback}顶部预览可逐张切换，输出位于各自的 seed 目录；仍需试听与游玩检查。`;
   }
   const report=task.result?.composer_v2_report||{},timing=report.timing;
+  const fallback = timing?.backend?.name === 'librosa_flux_dynamic_bpm_v2' ? fallbackMessage : '';
   const count=Number(report.accepted_with_conflicts_count||0);
   const references=report.rhythm_structure;
   const referenceNote=references && Number.isFinite(Number(references.context_refreshes))
@@ -373,11 +376,11 @@ function composerV2CompletionMessage(task) {
   if(timing?.automatic_tempo_map_applied) {
     const map=timing.effective_tempo_map||[];
     const source=timing.tempo_source==='audio_local_ratio'?'，局部检测':'';
-    return `${base}；已应用自动变速表（${map.length}段${source}）：${map.map(x=>`${Number(x.bpm).toFixed(3)} BPM @ ${x.beat}拍`).join(' → ')}。请试听核对变速边界与半速／倍速；详情见生成报告。`;
+    return `${base}；已应用自动变速表（${map.length}段${source}）：${map.map(x=>`${Number(x.bpm).toFixed(3)} BPM @ ${x.beat}拍`).join(' → ')}。${fallback}请试听核对变速边界与半速／倍速；详情见生成报告。`;
   }
   if(!timing||!Number.isFinite(timing.effective_bpm)||!Number.isFinite(timing.effective_first))return base+"；查看谱面与 .composer_v2.json，仍需试听与游玩检查。";
   const source=timing.tempo_source==="manual_tempo_map"?"变速表":timing.bpm_auto?"自动识别":"手动";
-  const warning=timing.variable_tempo_suspected?"检测到局部变速，当前仍采用单一 BPM；请核对并填写手动 tempo map。":Array.isArray(timing.warnings)&&timing.warnings.length?"检测一致性偏低，请查看日志中的时钟警告。":"";
+  const warning=fallback || (timing.variable_tempo_suspected?"检测到局部变速，当前仍采用单一 BPM；请核对并填写手动 tempo map。":Array.isArray(timing.warnings)&&timing.warnings.length?"检测一致性偏低，请查看日志中的时钟警告。":"");
   return `${base}；BPM ${timing.effective_bpm.toFixed(4)}（${source}），起始偏移 ${timing.effective_first.toFixed(5)} 秒（${timing.first_auto?"自动相位":"手动"}）。${warning}${timing.bpm_auto?"请复核半速／倍速计数；":""}仍需试听与游玩检查。`;
 }
 function requireV2ExhaustionSupport(status,payload) {
