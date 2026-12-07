@@ -828,7 +828,13 @@ class ComposerV2(nn.Module):
                 if edit_inputs is not None:
                     edit_inputs['groups'] = groups
         step = getattr(runtime, 'step', None) if use_cache else None
-        accelerated = step(x,condition,beats,batch['token_mask'],cache,state,groups) if step else None
+        step_groups = groups
+        if (step is not None and isinstance(groups, tuple) and edit_inputs is None and ids.size(0) == 1
+                and 1 < length - start <= getattr(runtime, 'max_chunk_tokens', 0)):
+            # A short causal query is the same computation as its tokens taken
+            # one at a time. Each token then reads only its own audio tile.
+            step_groups = [int(tile) for tile in tiles[0][start:length]]
+        accelerated = step(x,condition,beats,batch['token_mask'],cache,state,step_groups) if step else None
         if accelerated is not None:
             x=accelerated
         else:

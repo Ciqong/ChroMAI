@@ -170,6 +170,10 @@ class _HistoryGraph:
 
 
 class CudaDecoderRuntime:
+    # A replay per token is bound by GPU kernel latency, while an eager query
+    # costs about the same at any length. Past about 8 tokens eager is faster.
+    max_chunk_tokens = 8
+
     def __init__(self, layers):
         self.layers = layers
         self.reset()
@@ -197,7 +201,33 @@ class CudaDecoderRuntime:
             self.report.setdefault('history_fallbacks', {})[type(module).__name__] = str(exc)
             return None
 
+    def _token_steps(self, x, condition, beats, mask, audio, state, tiles):
+        """Run a short causal query through the single-token graph, one token at a time."""
+        start = state['length']
+        if (self.failed or not start or x.size(0) != 1 or len(tiles) != x.size(1)
+                or min(tiles) < 0 or mask.size(1) != start + len(tiles)):
+            return None
+        out = torch.empty_like(x)
+        try:
+            for i, tile in enumerate(tiles):
+                state['length'] = start + i
+                y = self.step(x[:, i:i+1], condition, beats[:, i:i+1], mask[:, :start+i+1], audio, state, tile)
+                if y is None:
+                    # Discard this query's graph appends; the eager path rewrites them from start.
+                    for live in state['layers']:
+                        if 'self_kv' in live:
+                            live['self_kv'] = tuple(v[..., :start, :] for v in live['self_kv'])
+                    state.pop('cuda_graph_tail', None)
+                    return None
+                out[:, i:i+1].copy_(y)
+        finally:
+            state['length'] = start
+        self.report['token_step_queries'] = self.report.get('token_step_queries', 0) + 1
+        return out
+
     def step(self, x, condition, beats, mask, audio, state, groups):
+        if isinstance(groups, list):
+            return self._token_steps(x, condition, beats, mask, audio, state, groups)
         if (self.failed or threading.get_ident() != self.owner_thread
                 or not isinstance(groups, int) or x.shape[:2] != (1, 1)
                 or not x.is_cuda or x.dtype != torch.float32 or torch.is_autocast_enabled('cuda')
