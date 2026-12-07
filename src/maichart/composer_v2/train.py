@@ -16,11 +16,13 @@ import time
 import numpy as np
 import torch
 from torch.utils.data import DataLoader
+from maichart.levare.family import PHRASE_SCOPES, PHRASE_WRITER, PHRASE_SELECTOR
 from .batching import compatible_contract
 from .checkpoint import FAMILY,SCHEMA,read,save,save_epoch_snapshot,inspect_payload
 from .codec import ComponentCodec
 from .data import (AUDIO_LOCAL_BATCH_ORDER, GLOBAL_BATCH_ORDER, ComposerV2Dataset,
                    collate_composer_v2, LengthBucketBatchSampler)
+from .training_memory import RecentCudaTiming, auto_replay_mode
 from .conditions import LEVEL_ONLY,RADAR_STYLE,POLICIES,condition_contract,policy_from_config
 from . import chart_dialect, hand_plan, intent_policy, learning_rate, timing_recovery, spatial_policy
 from .defaults import AUDIO_WRITING_POLICIES
@@ -38,6 +40,8 @@ def emit(kind,**values):
 def parser():
     from .defaults import LR_SCHEDULES, TRAIN_DEFAULTS
     result=argparse.ArgumentParser(description=__doc__)
+    result.add_argument('--family',choices=(FAMILY,'levare_v1'),default=FAMILY)
+    result.add_argument('--levare-preferences', help='Reviewed candidate comparison file for Levare training')
     result.add_argument("--manifest",required=True)
     result.add_argument("--validation-manifest")
     result.add_argument('--quality-enabled', action=argparse.BooleanOptionalAction, default=True,
@@ -85,7 +89,7 @@ def parser():
     result.add_argument('--future-configuration-weight', type=float,
                         help=f'Weight of the ordered future chart objective (default {FUTURE_CONFIGURATION_WEIGHT})')
     result.add_argument('--finetune-scope', choices=FINETUNE_SCOPE_CHOICES, default='auto',
-                        help='Train all parameters, only music-reading parameters, or only the experimental intent module')
+                        help='Choose all parameters, music-reading connections, the Composer v2 intent module, or the grounded Levare section selector')
     result.add_argument('--hand-plan-policy',choices=hand_plan.CHOICES,default='auto',
                         help='手顺预判：每组落笔前预测动作与衔接。自动沿用检查点，新模型关闭。')
     result.add_argument('--hand-label-limit',type=int,help='手顺弱标注训练谱面上限，默认 128，0 为全量；续训继承')
@@ -111,6 +115,7 @@ def parser():
     from .intensity import CHOICES as CURVE_CHOICES
     result.add_argument('--intensity-curve',choices=CURVE_CHOICES,default='auto',
                         help='Train low-frequency event/object rate curves; resume inherits its parent policy')
+    result.add_argument('--slide-route-learning', choices=('auto','off','route_mix_v1'), default='auto')
     result.add_argument('--reviewed-reference-policy',choices=('auto','approved_only','off'),default='auto',
                         help='Allow [REF] on unmarked_weight=0 charts only when every referenced event is approved; resume inherits parent contract')
     result.add_argument('--auto-quality-policy',choices=('auto','on','off'),default='auto',
@@ -144,8 +149,19 @@ def configure_trainable_parameters(model, scope):
                                 path[2] == 'norms' and path[3] in ('1', '2')))
         music_projection = path[0] in ('paired_music', 'entry_preview', 'future_configuration_head', 'local_writing',
                                        'spatial_history', 'intent','hand_plan','hand_memory')
-        trainable = (path[0] == 'intent' if scope == 'intent_only'
-                     else scope == 'all' or decoder_reading or music_projection)
+        if path[0]=='intensity' and model.intensity.enhanced:
+            music_projection=True
+        if getattr(getattr(model, 'config', None), 'family', None) == 'levare_v1':
+            music_projection |= path[0].startswith('levare_')
+        if path[0] == 'levare_phrase':
+            trainable = ((scope == PHRASE_WRITER and path[1] in ('codes', 'write', 'choose_components'))
+                         or (scope == PHRASE_SELECTOR and path[1] in ('listen', 'chooser')))
+        elif scope in PHRASE_SCOPES:
+            trainable = False
+        elif scope in ('intent_only', 'levare_selection'):
+            trainable = path[0] == ('intent' if scope == 'intent_only' else 'levare_selector')
+        else:
+            trainable = scope == 'all' or decoder_reading or music_projection
         parameter.requires_grad_(trainable)
         if trainable:
             trainable_names.append(name)
@@ -329,6 +345,16 @@ def _autocast(device,precision):
     if precision=="fp32":return nullcontext()
     return torch.autocast(device_type=device.type,dtype=torch.bfloat16 if precision=="bf16" else torch.float16)
 
+
+def _rescale_gradients(parameters, factor, device):
+    gradients = [p.grad for p in parameters if p.grad is not None]
+    if device.type == 'cuda' and gradients:
+        # Identical per-element scaling before clipping, with batched launches.
+        torch._foreach_mul_(gradients, factor)
+    else:
+        for gradient in gradients:
+            gradient.mul_(factor)
+
 def _cpu_budget(batch,time_tokens=None):
     active=batch["labels"].ne(-100)
     weights=batch.get("token_weights",active.float()).float()*active
@@ -368,7 +394,8 @@ def _validate(model,loader,device,precision,maximum):
     has_hand = getattr(model.config,'hand_plan_policy','off')!='off'
     if has_hand:
         val_hand=torch.zeros(14,device=device)
-    has_memory=hasattr(model,'hand_memory')
+    free_phrases = getattr(model, 'levare_phrase_scope', None) in PHRASE_SCOPES
+    has_memory=hasattr(model,'hand_memory') and not free_phrases
     if has_memory:
         val_memory=torch.zeros(2,device=device)
         evidence=torch.zeros(3,len(hand_plan.hand_memory.FIELDS),device=device)
@@ -379,6 +406,7 @@ def _validate(model,loader,device,precision,maximum):
     model.validation_nonphase_time_loss=None
     model.validation_curve_loss=None
     model.validation_curve_mae=None
+    model.validation_curve_extremes=None
     model.validation_future_configuration_loss=None
     model.validation_slide_geometry_loss=None
     model.validation_spatial_effect=None
@@ -391,16 +419,18 @@ def _validate(model,loader,device,precision,maximum):
     model.eval();numerator=torch.zeros((),device=device);mass_sum=0.
     finite=torch.ones((),device=device,dtype=torch.bool)
     curve_numerator=torch.zeros((),device=device)
+    phrase_totals = torch.zeros(3, device=device) if free_phrases else None
     future_configuration_numerator=torch.zeros((),device=device)
     if has_intent:
         intent_totals = torch.zeros(len(intent_policy.METRICS), device=device)
     geometry_numerator=0.
     geometry_rows=0
     spatial=None
-    if getattr(model.config,'spatial_policy','off') != 'off':
+    if getattr(model.config,'spatial_policy','off') != 'off' and not free_phrases:
         from .spatial_metrics import SpatialValidation
         spatial=SpatialValidation(model,min(len(loader),maximum) if maximum else len(loader))
     curve_error=torch.zeros(2,device=device);curve_exposure=torch.zeros(2,device=device)
+    extremes=torch.zeros((2,2),device=device)
     with torch.inference_mode():
         for index,batch in _batches(loader):
             if maximum and index>=maximum:break
@@ -426,6 +456,9 @@ def _validate(model,loader,device,precision,maximum):
                     del cache
                 loss,metrics=model.loss(output,batch)
             finite=finite&torch.isfinite(loss)
+            if phrase_totals is not None:
+                observed = metrics['levare_free_phrase_observed']
+                phrase_totals += observed * torch.stack((loss, metrics['levare_free_phrase_gain'], torch.ones_like(loss)))
             numerator+=metrics['token_loss']*max(1.,mass);mass_sum+=mass
             curve_numerator+=metrics['curve_loss']*max(1.,mass)
             if has_hand and 'hand_prediction' in output:
@@ -456,6 +489,14 @@ def _validate(model,loader,device,precision,maximum):
                 quality=batch.get('curve_quality_weights',torch.ones_like(batch['curve_counts'])).float()
                 sample_quality=batch.get('sample_weight',torch.ones(widths.size(0),device=device)).float()
                 exposure=widths[...,None]*quality*sample_quality[:,None,None]
+                if model.intensity.enhanced:
+                    truth=batch['curve_counts'][...,0]/widths.clamp_min(1e-6)
+                    weight=exposure[...,0]*(widths>=.99)
+                    typical=(truth*weight).sum(1,keepdim=True)/weight.sum(1,keepdim=True).clamp_min(1e-6)
+                    masks=torch.stack(((truth>0)&(truth>=1.5*typical),truth==0))*weight
+                    error=(output['curve_rates'][...,0]-truth).abs()
+                    extremes[0]+=(error*masks).sum((1,2))
+                    extremes[1]+=masks.sum((1,2))
                 curve_error+=((output['curve_rates']-batch['curve_counts']/widths[...,None].clamp_min(1e-6)).abs()*exposure).sum((0,1))
                 curve_exposure+=exposure.sum((0,1))
             phase_numerator+=metrics["phase_loss"]*max(1.,phase_mass);phase_mass_sum+=phase_mass
@@ -493,7 +534,15 @@ def _validate(model,loader,device,precision,maximum):
         model.validation_curve_loss=float(curve_numerator)/max(1.,mass_sum)
         values=(curve_error/curve_exposure.clamp_min(1e-6)).cpu().tolist()
         model.validation_curve_mae=[value if exposure>0 else None for value,exposure in zip(values,curve_exposure.cpu().tolist())]
+        if model.intensity.enhanced:
+            errors,seconds=extremes.tolist()
+            model.validation_curve_extremes=[e/s if s>0 else None for e,s in zip(errors,seconds)]
     model.train()
+    if phrase_totals is not None:
+        objective, gain, observed = phrase_totals.tolist()
+        model.validation_intent_metrics.update(validation_free_phrase_gain=gain / observed if observed else None,
+                                               validation_free_phrase_observed=observed)
+        return objective / observed if observed else None
     return result
 
 
@@ -543,7 +592,7 @@ def train(args):
 
 
 def _same_training_run(saved, parent):
-    if saved.get('family') != FAMILY or saved.get('schema') != SCHEMA:
+    if saved.get('family') != parent.get('family') or saved.get('schema') != parent.get('schema'):
         return False
     if saved.get('training_run_id') and parent.get('training_run_id'):
         return saved['training_run_id'] == parent['training_run_id']
@@ -560,8 +609,8 @@ def _same_training_run(saved, parent):
 
 
 def _train(args):
-    from .training_output import WEIGHTS, check_destination, check_resume_work
-    from .model import ComposerV2Config,ComposerV2
+    from .training_output import weight_names, check_destination, check_resume_work
+    from .model import ComposerV2Config,build_model
     from .audio import AudioFeatureStore
 
     args.cuda_memory_budget_gb = getattr(args, 'cuda_memory_budget_gb', 0.0)
@@ -593,8 +642,13 @@ def _train(args):
     directory=Path(args.checkpoint_dir).resolve()
     parent_path=Path(args.resume or args.init_checkpoint).resolve() if args.resume or args.init_checkpoint else None
     source_directory=parent_path.parent if parent_path else None
-    artifacts=[directory/name for name in WEIGHTS]
-    check_destination(directory, 'resume' if args.resume else 'finetune' if args.init_checkpoint else 'fresh', parent_path)
+    family = getattr(args,'family',FAMILY)
+    if getattr(args, 'activation_checkpointing', 'auto') == 'auxiliary' and family != 'levare_v1':
+        raise ValueError('仅重算额外写谱只适用于 Levare')
+    from .checkpoint import schema_for
+    names = weight_names(family)
+    artifacts=[directory/name for name in names]
+    check_destination(directory, 'resume' if args.resume else 'finetune' if args.init_checkpoint else 'fresh', parent_path, family)
     requested_training_window = getattr(args, 'training_window_events', None)
     if (args.init_checkpoint and requested_training_window not in (None, args.refresh_events)
             and (directory == source_directory or any(path.exists() for path in artifacts))):
@@ -603,11 +657,13 @@ def _train(args):
     inherit_best = False
     inherited_best = None
     if parent:
+        if parent.get('family') != family:
+            raise ValueError('父检查点与所选模型族不同')
         checked=inspect_payload(parent)
         if not checked["valid"] or (args.resume and not checked["can_resume"]):raise ValueError("Parent checkpoint cannot initialize this training mode: "+str(checked.get("error")))
         if args.resume:
             check_resume_work(checked,args.epochs,args.max_steps)
-            source_best = source_directory / WEIGHTS[1]
+            source_best = source_directory / names[1]
             if source_best.is_file():
                 candidate = read(source_best)
                 inherit_best = (_same_training_run(candidate, parent) and
@@ -662,12 +718,20 @@ def _train(args):
         raise ValueError('断点续训需要沿用保存时的生成前文模式与样本文件')
     args.musical_context_policy, args.musical_context_probability = resolve_musical_context(
         getattr(args, 'musical_context', 'auto'), getattr(args, 'musical_context_probability', None),
-        sequence_policy=args.sequence_policy, parent_contract=parent_contract, resume=bool(args.resume))
+        sequence_policy=args.sequence_policy, parent_contract=parent_contract, resume=bool(args.resume), family=family)
     parent_model = (parent.get('model_config') or parent.get('config')) if parent else {}
     args.musical_relation_policy, args.musical_relation_fraction = resolve_auxiliary_policy(
         getattr(args, 'musical_relation_policy', 'auto'), getattr(args, 'musical_relation_fraction', None),
         feature='musical_relation', choices=MUSICAL_RELATION_CHOICES, default=MUSICAL_RELATION_FRACTION,
         sequence_policy=args.sequence_policy, saved_config=parent_contract, resume=bool(args.resume))
+    if family == 'levare_v1':
+        if args.sequence_policy != 'continuous_events_v1' or getattr(args,'intent_policy','auto') not in ('auto','off'):
+            raise ValueError('Levare uses continuous events and its integrated intent model')
+        if not parent:
+            for field, default in (('hand_plan_policy','contact_memory_v2'), ('spatial_policy','disk_geometry_v1'),
+                                   ('future_configuration_policy','audio_writing_v4'), ('music_context','song_paired_v2')):
+                if getattr(args,field,'auto') == 'auto':
+                    setattr(args,field,default)
     args.hand_plan_policy=hand_plan.resolve(getattr(args,'hand_plan_policy','auto'),saved=parent_model,resume=bool(args.resume))
     previous_hand=parent_model.get('hand_plan_policy','off')
     hand_migration=bool(parent and previous_hand!=args.hand_plan_policy)
@@ -676,9 +740,27 @@ def _train(args):
     previous_intent = parent_model.get('intent_policy', 'off')
     args.finetune_scope = resolve_finetune_scope(
         getattr(args, 'finetune_scope', 'auto'), parent_contract, resume=bool(args.resume),
-        initialized=bool(args.init_checkpoint), intent_policy=args.intent_policy, previous_intent=previous_intent)
+        initialized=bool(args.init_checkpoint), intent_policy=args.intent_policy, previous_intent=previous_intent, family=family)
+    phrase_training = args.finetune_scope in PHRASE_SCOPES
+    from . import slide_route_learning
+    args.slide_route_learning = slide_route_learning.resolve(getattr(args,'slide_route_learning','auto'), parent_contract,
+        resume=bool(args.resume), phrase_only=phrase_training)
+    if phrase_training:
+        if args.finetune_scope == PHRASE_SELECTOR and not checked['training_capabilities']['levare_phrase_writer']:
+            raise ValueError('请先完成「新构思 · 学整段写法」，再用保存的检查点训练「新构思 · 听歌选写法」。')
+        if prefix_bank is not None or getattr(args, 'levare_preferences', None):
+            raise ValueError('新构思从人写的谱面学习。请关闭生成前文和候选偏好输入。')
+        # Frozen weights, dimensions and audio features always travel together.
+        inherited = ComposerV2Config.from_dict(parent_model)
+        for key in ('audio_backend', 'mert_model', 'd_model', 'layers', 'nhead', 'dim_feedforward', 'dropout',
+                    'window_beats', 'history_beats', 'future_beats', 'ticks_per_beat', 'max_tokens', 'refresh_events',
+                    'audio_layers', 'song_layers', 'local_audio_block_beats', 'hand_plan_policy'):
+            setattr(args, key, getattr(inherited, key))
+        hand_migration = False
     if hand_migration and args.finetune_scope=='intent_only':
         raise ValueError('启用手顺预判请选择全参数或音乐读取连接微调')
+    if args.finetune_scope == 'levare_selection' and not parent_model.get('levare_action_grounding'):
+        raise ValueError('仅训练选择器需要已有动作编码的 Levare 检查点；更早的版本可使用全参数微调。')
     backbone = intent_policy.fixed_backbone_options(vars(args), saved=parent_model,
                                                    scope=args.finetune_scope, resume=bool(args.resume))
     if backbone:
@@ -710,6 +792,8 @@ def _train(args):
         raise ValueError('Changing musical relation, ordered future, or fine-tuning scope requires a new checkpoint directory')
     recovery_policy=timing_recovery.resolve(getattr(args,'timing_recovery','auto'),sequence_policy=args.sequence_policy,
         saved=parent_contract.get('timing_recovery','off'),resume=bool(args.resume))
+    if family == 'levare_v1':
+        recovery_policy = 'off'
     if (args.init_checkpoint and recovery_policy!=parent_contract.get('timing_recovery','off')
             and (directory==source_directory or any(path.exists() for path in artifacts))):
         raise ValueError('更换前文纠错策略请使用新的微调输出目录')
@@ -827,8 +911,28 @@ def _train(args):
     if audio_block_migration and (args.resume or directory == source_directory or any(p.exists() for p in artifacts)):
         raise ValueError('Changing local audio sharing requires init-checkpoint in a new directory')
     config=ComposerV2Config.from_dict({key:getattr(args,key) for key in ("d_model","layers","nhead","dim_feedforward","dropout","window_beats","history_beats","future_beats","ticks_per_beat","max_tokens","audio_backend","mert_model","condition_policy","sequence_policy","refresh_events","onset_readout_policy","structure_policy","intensity_policy","audio_layers","song_layers","music_context_policy","local_audio_block_beats","attention_normalization","future_configuration_policy","future_configuration_weight","spatial_policy","intent_policy","hand_plan_policy")})
+    if family == 'levare_v1':
+        selection = (not (args.resume or phrase_training) or parent_model.get('levare_action_selection', False))
+        grounded = parent_model.get('levare_action_grounding', False) if phrase_training else True
+        config = ComposerV2Config.from_dict(dict(config.to_dict(), family=family, levare_action_grounding=grounded,
+            levare_action_selection=selection, levare_phrase_codes=phrase_training or parent_model.get('levare_phrase_codes', False)))
     parent_config = ComposerV2Config.from_dict(parent.get('model_config') or parent.get('config')).to_dict() if parent else None
     comparable_config = dict(config.to_dict())
+    phrase_migration = bool(phrase_training and not parent_config.get('levare_phrase_codes', False))
+    if phrase_migration:
+        comparable_config.pop('levare_phrase_codes')
+    if phrase_training and comparable_config != parent_config:
+        raise ValueError('微调新构思时需要沿用检查点的音乐与写谱设置。请将相关设置恢复为自动。')
+    selector_migration = bool(parent and config.levare_action_selection and not parent_config.get('levare_action_selection'))
+    if selector_migration:
+        comparable_config.pop('levare_action_selection')
+    if args.finetune_scope == 'levare_selection' and comparable_config != parent_config:
+        raise ValueError('仅训练分段构思选择时需要沿用父检查点的写谱结构')
+    grounding_migration = bool(parent and config.levare_action_grounding and not parent_config.get('levare_action_grounding'))
+    if grounding_migration:
+        if not args.init_checkpoint:
+            raise ValueError('Levare 构思监督已更新，请用微调从旧检查点载入，并选择新的输出目录。')
+        comparable_config.pop('levare_action_grounding')
     if migration: comparable_config['condition_policy'] = parent_policy
     if onset_migration: comparable_config['onset_readout_policy'] = parent_config['onset_readout_policy']
     if structure_migration: comparable_config['structure_policy'] = parent_config['structure_policy']
@@ -864,7 +968,8 @@ def _train(args):
     dataset_class=ComposerV2Dataset
     if args.sequence_policy=='continuous_events_v1':
         from .stream_data import StreamDataset
-        dataset_class=StreamDataset;options['refresh_events']=args.refresh_events
+        from maichart.levare.family import dataset_type
+        dataset_class=dataset_type(family);options['refresh_events']=args.refresh_events
         options['local_audio_block_beats'] = args.local_audio_block_beats
         options.update(timing_recovery_policy=recovery_policy,augmentation_seed=args.seed,
                        onset_readout_policy=args.onset_readout_policy,structure_policy=args.structure_policy,
@@ -879,7 +984,20 @@ def _train(args):
             options['spatial_policy'] = args.spatial_policy
         if args.intent_policy != 'off':
             options['intent_policy'] = args.intent_policy
+    if config.levare_action_selection:
+        options['landmark_actions'] = True
+    if phrase_training:
+        options.update(free_phrase_targets=True, validate_fixed_vocabulary=True, full_sources_only=True)
     train_options=dict(options)
+    feedback = getattr(args, 'levare_preferences', None)
+    if family == 'levare_v1':
+        if not feedback and args.resume:
+            feedback = parent.get('args', {}).get('levare_preferences')
+        if feedback:
+            args.levare_preferences = str(Path(feedback).resolve())
+            train_options['preference_file'] = args.levare_preferences
+    elif feedback:
+        raise ValueError('真人候选对照文件仅适用于 Levare')
     if args.sequence_policy=='continuous_events_v1':
         train_options.update(reference_augmentation=True, training_window_events=args.training_window_events,
             musical_context_policy=args.musical_context_policy,
@@ -893,7 +1011,7 @@ def _train(args):
     with scorer if scorer is not None else nullcontext():
         from .codec import VocabularyCoverageError
         try:
-            dataset=dataset_class(args.manifest,extend_vocabulary=bool(args.init_checkpoint),**train_options)
+            dataset=dataset_class(args.manifest,extend_vocabulary=bool(args.init_checkpoint and not phrase_training),**train_options)
         except VocabularyCoverageError as error:
             if not args.resume:
                 raise
@@ -909,7 +1027,7 @@ def _train(args):
         if prefix_bank is not None:
             generated_prefix.install(dataset, prefix_bank, args.generated_prefix_mode)
         vocabulary_changed = codec is not None and dataset.codec is not codec
-        if vocabulary_changed and dataset.codec.vocab_size != codec.vocab_size and args.finetune_scope == 'intent_only':
+        if vocabulary_changed and dataset.codec.vocab_size != codec.vocab_size and args.finetune_scope in ('intent_only','levare_selection'):
             raise ValueError('当前素材新增了检查点未学习的词项。请选择全参数微调以学习新词项，或使用原词表覆盖的素材。')
         if vocabulary_changed and (directory == source_directory or any(path.exists() for path in artifacts)):
             raise ValueError('Vocabulary expansion requires a new checkpoint directory; retain the parent')
@@ -923,7 +1041,7 @@ def _train(args):
             validation_options['full_sources_only']=True
         validation=dataset_class(args.validation_manifest,**validation_options) if args.validation_manifest else None
     hand_cache_contract = {}
-    if args.hand_plan_policy in hand_plan.hand_memory.POLICIES:
+    if args.hand_plan_policy in hand_plan.hand_memory.POLICIES and not phrase_training:
         from . import hand_label_cache
         if args.resume:
             parent_contract = hand_label_cache.normalize_contract(parent_contract)
@@ -1020,6 +1138,21 @@ def _train(args):
         contract['spatial_policy'] = args.spatial_policy
     if args.hand_plan_policy != 'off':
         contract['hand_plan_policy'] = args.hand_plan_policy
+    if family == 'levare_v1':
+        from maichart.levare.data import EVIDENCE_VERSION, SUPERVISION_VERSION
+        contract['levare'] = dict(architecture=2, audio_evidence=EVIDENCE_VERSION, supervision=SUPERVISION_VERSION,
+                                  writer_comparison='paired_action_odds_v1')
+        if config.levare_action_selection:
+            from maichart.levare.data import SELECTION_VERSION
+            contract['levare']['selection'] = SELECTION_VERSION
+            contract['levare']['section_execution'] = 'relative_profile_supported_draw_v1'
+        if dataset.preference_identity is not None:
+            contract['levare']['preference_identity'] = dataset.preference_identity
+        if phrase_training:
+            from maichart.levare.phrase_codes import TARGET_VERSION
+            contract['levare']['free_phrase_targets'] = TARGET_VERSION
+    if args.slide_route_learning != 'off':
+        contract['slide_route_learning'] = args.slide_route_learning
     if hand_cache_contract:
         contract['hand_labels']=hand_cache_contract
     if args.intent_policy != 'off':
@@ -1045,20 +1178,33 @@ def _train(args):
     if args.resume and (not _same_data_identity(parent["data_identity"],identity)
                         or not compatible_contract(parent["training_contract"],contract)):
         raise ValueError("Exact resume data/optimizer/schedule contract changed; retain the parent and use compatible finetune in a new directory")
-    model=ComposerV2(config,codec).to(device)
+    model=build_model(config,codec).to(device)
+    if phrase_training:
+        model.levare_phrase_scope = args.finetune_scope
     if hasattr(model,'hand_memory'):
         hashes=[getattr(s.audio,'identity',{}).get('audio_sha256') for s in dataset.songs]
         model.hand_training_recordings=set(hashes) if all(hashes) else None
     from .training_memory import configure as configure_memory, configure_projection_packing, configure_decoder_flash_attention, cuda_stats
     memory_policy=configure_memory(model,getattr(args,'activation_checkpointing','auto'),device)
+    track_peak_batch = family == 'levare_v1' and device.type == 'cuda'
+    adaptive_replay = track_peak_batch and memory_policy['enabled'] and memory_policy['scope'] == 'decoder'
+    normalized_replay = model.config.attention_normalization == 'qk_rms_v1' and not torch.are_deterministic_algorithms_enabled()
+    if adaptive_replay:
+        memory_policy['adaptive_replay'] = True
     projection_policy=configure_projection_packing(model,args.attention_projection_packing,device)
     flash_policy=configure_decoder_flash_attention(model,flash,device)
     if parent:
         parent_state = parent['model_state_dict']
         if vocabulary_changed:
             parent_state = _extend_vocabulary_state(model, parent_state, parent_vocab_size)
-        if migration or onset_migration or structure_migration or curve_migration or music_migration or depth_migration or future_migration or spatial_migration or intent_migration or hand_migration:
+        if phrase_migration or selector_migration or grounding_migration or migration or onset_migration or structure_migration or curve_migration or music_migration or depth_migration or future_migration or spatial_migration or intent_migration or hand_migration:
             expected_missing = {'condition_missing.weight'} if migration else set()
+            if grounding_migration:
+                expected_missing.add('levare_local_action.weight')
+            if selector_migration:
+                expected_missing.update('levare_selector.' + key for key in model.levare_selector.state_dict())
+            if phrase_migration:
+                expected_missing.update('levare_phrase.' + key for key in model.levare_phrase.state_dict())
             if music_migration:
                 expected_missing.update(k for k in model.state_dict() if k not in parent_state and
                     (k=='song_detail.weight' or k.endswith('.relative_beat') or k.startswith(('paired_music.','entry_preview.'))))
@@ -1080,13 +1226,14 @@ def _train(args):
                 expected_missing.update(missing_structure)
             if curve_migration:
                 if args.intensity_policy!='off':
-                    expected_missing.update(k for k in model.state_dict() if k.startswith('intensity.'))
+                    if parent_config['intensity_policy']=='off':
+                        expected_missing.update(k for k in model.state_dict() if k.startswith('intensity.'))
                 else:parent_state={k:v for k,v in parent_state.items() if not k.startswith('intensity.')}
             if future_migration:
                 from .local_writing import migrate_state, validate_migration_source
                 if args.spatial_policy != 'off':
                     with torch.device('meta'):
-                        validate_migration_source(ComposerV2(ComposerV2Config.from_dict(parent_config), codec), parent_state)
+                        validate_migration_source(build_model(ComposerV2Config.from_dict(parent_config), codec), parent_state)
                 parent_state, writing_missing = migrate_state(model, parent_state)
                 expected_missing.update(writing_missing)
             if spatial_migration:
@@ -1121,6 +1268,14 @@ def _train(args):
                 zero_initialization=not future_migration or args.future_configuration_policy in ('off',*AUDIO_WRITING_POLICIES))
         else:
             model.load_state_dict(parent_state,strict=True)
+    if phrase_migration:
+        examples = dataset.phrase_codebook_examples()
+        if not len(examples):
+            raise ValueError('训练素材没有词表覆盖且通过质检的完整配置句。')
+        count = model.levare_phrase.install_codebook(examples)
+        emit('runtime', stage='levare_free_phrases_ready', examples=len(examples), available_codes=count)
+    elif not args.resume and args.finetune_scope == PHRASE_WRITER:
+        model.levare_phrase.selector_updates.zero_()
     if hasattr(model,'onset_readout') and (not parent or onset_migration):
         model.onset_readout.fit_normalization(dataset.songs)
     trainable_names, trainable_parameters = configure_trainable_parameters(model, args.finetune_scope)
@@ -1161,13 +1316,26 @@ def _train(args):
         else "validation_quality_weighted_token_ce") if validation_loader is not None else (
             "training_quality_weighted_token_ce_validation_unavailable" if validation is not None
             else "training_quality_weighted_token_ce_no_validation")
+    if phrase_training:
+        best_basis = 'validation_free_phrase_objective' if validation_loader is not None else 'training_free_phrase_objective'
     epoch_loss_gpu=torch.tensor(float(state.get("epoch_loss_sum",0.)),device=device)
     epoch_mass=float(state.get("epoch_weight_sum",0.))
     running_mass=0.
     running_relation_mass=0.
+    levare_names = ('levare_audio_loss', 'levare_plan_loss', 'levare_editor_loss', 'levare_preference_loss',
+                    'levare_writer_pair_loss', 'levare_selection_loss', 'levare_free_writer_loss',
+                    'levare_free_selector_loss', 'levare_free_phrase_gain', 'levare_free_phrase_observed')
+    levare_totals = torch.zeros((2, len(levare_names)), device=device) if family == 'levare_v1' else None
+    levare_pending = torch.zeros_like(levare_totals) if levare_totals is not None else None
+    pending_human = False
+    phrase_signal = torch.zeros((), device=device, dtype=torch.bool) if phrase_training else None
     def supervision_audit():
         fraction=running_relation_mass/running_mass if running_mass else 0.
-        return dict(token_weight_sum=running_mass, musical_relation_extra_mass=running_relation_mass,
+        extra = {}
+        if levare_totals is not None:
+            sums, counts = levare_totals.tolist()
+            extra['levare_losses'] = {name: sums[i] / counts[i] for i, name in enumerate(levare_names) if counts[i]}
+        return dict(**extra, token_weight_sum=running_mass, musical_relation_extra_mass=running_relation_mass,
                     musical_relation_extra_fraction=fraction)
     def flush_epoch():
         state["epoch_loss_sum"]=float(epoch_loss_gpu)
@@ -1182,7 +1350,7 @@ def _train(args):
             saved_config.pop('hand_plan_policy',None)
         if args.intent_policy == 'off':
             saved_config.pop('intent_policy', None)
-        payload=dict(schema=SCHEMA,family=FAMILY,training_run_id=run_id,model_config=saved_config,config=saved_config,
+        payload=dict(schema=schema_for(family),family=family,training_run_id=run_id,model_config=saved_config,config=saved_config,
             codec=codec.to_dict(),model_state_dict=model.state_dict(),optimizer_state_dict=optimizer.state_dict(),
             scaler_state_dict=scaler.state_dict(),rng_state=rng_state(),training_state=dict(state),
             data_identity=identity,training_contract=contract,args=vars(args),best_basis=best_basis,
@@ -1191,7 +1359,9 @@ def _train(args):
             condition_contract=condition_contract(args.condition_policy),
             selection_loss=state["best_loss"] if state["best_loss"] is not None else state["last_loss"],
             best_provisional=state["best_loss"] is None)
-        if hasattr(model,'hand_memory') and hand_validation_step==state['optimizer_steps']:
+        if phrase_training and 'hand_memory_qualified' in parent:
+            payload['hand_memory_qualified'] = list(parent['hand_memory_qualified'])
+        elif hasattr(model,'hand_memory') and hand_validation_step==state['optimizer_steps']:
             payload['hand_memory_qualified']=list(getattr(model,'hand_qualified',()))
         save(artifacts[0],payload)
         if improved or not artifacts[1].exists():
@@ -1255,11 +1425,14 @@ def _train(args):
     gesture_pairs_seen=0
     group_metrics=torch.zeros(7+int(has_geometry),device=device);group_finite=torch.ones((),device=device,dtype=torch.bool)
     group_mass=0.;group_time_mass=0.;group_component_mass=0.;group_phase_mass=0.;group_relation_mass=0.;stop=False
+    route_supervision = slide_route_learning.RouteSupervision(codec) if args.slide_route_learning != 'off' else None
     time_tokens=model.time_tokens.detach().cpu();phase_tokens=model.phase_targets.detach().cpu()
     if device.type=="cuda":torch.cuda.reset_peak_memory_stats(device)
     elif device.type=='xpu':torch.xpu.reset_peak_memory_stats(device)
     initial_steps = state['optimizer_steps']
+    peak_batch = None
     for epoch in range(int(state["epoch"]),args.epochs):
+        recent = RecentCudaTiming() if track_peak_batch else None
         sampler.set_epoch(epoch)
         cursor=int(state["batch_cursor"]) if epoch==state["epoch"] else 0
         epoch_started=time.perf_counter()
@@ -1270,6 +1443,9 @@ def _train(args):
         epoch_mass=float(state.get("epoch_weight_sum",0.))
         pending=[]
         for batch_index,batch in _batches(loader,cursor,pending=pending):
+            if track_peak_batch:
+                previous_peak = torch.cuda.max_memory_allocated(device)
+                previous_captures = model._training_gru.captures
             now=time.perf_counter();data_sec+=now-previous
             tokens,mass,time_mass,component_mass,relation_mass=_cpu_budget(batch,time_tokens)
             input_tokens+=int(batch['token_mask'].sum())
@@ -1281,16 +1457,44 @@ def _train(args):
             mechanics_mass=batch.get('mechanics_mass',0.)
             budget=max(1.,mass+mechanics_mass) if cpu_valid else 1.
             _select_loss_positions(batch)
+            if route_supervision is not None:
+                route_supervision.attach(batch)
             batch=_device_batch(batch,device)
+            if adaptive_replay:
+                free, _ = torch.cuda.mem_get_info(device)
+                if cuda_budget:
+                    free = min(free, cuda_budget * 2**30 - torch.cuda.memory_reserved(device))
+                tiles, frames = batch['tile_frames'].shape
+                # Observe a full accumulation with Adam's moments resident
+                # before trading more memory for less attention work.
+                allow_single = (normalized_replay and state['optimizer_steps'] - initial_steps >= 2
+                                and not batch.get('levare_preferences'))
+                model.auto_replay_mode = auto_replay_mode(
+                    free, model.auto_replay_mode, width=model.config.d_model, token_slots=batch['input_ids'].numel(),
+                    local_rows=tiles * ((frames + 1) // 2), allow_single=allow_single)
             if 'gesture_weights' in batch:
                 gesture_pairs_seen+=batch['gesture_weights'].numel()
+            if recent is not None:
+                forward_start = recent.mark()
             with _autocast(device,precision):
                 loss,metrics=model.loss(model(batch),batch)
+            if recent is not None:
+                backward_start = recent.mark()
             scaler.scale(loss*(budget/1024.)).backward()
+            if recent is not None:
+                backward_end = recent.mark()
             if 'layout_replay' in batch:
                 replay_keys+=len(batch['layout_replay']['coordinates'])
                 running[7]+=metrics['layout_replay_changed']
             group_finite=group_finite&torch.isfinite(loss.detach())&cpu_valid
+            if phrase_signal is not None:
+                phrase_signal |= metrics['levare_free_phrase_mass'] > 0
+            if levare_pending is not None:
+                for i, name in enumerate(levare_names):
+                    if name in metrics:
+                        levare_pending[0, i] += metrics[name].detach()
+                        levare_pending[1, i] += 1
+                pending_human |= 'levare_preference_loss' in metrics and args.finetune_scope != 'levare_selection'
             group_metrics[:7]+=torch.stack((metrics['token_loss']*mass,
                 metrics["time_loss"]*max(1.,time_mass),metrics["component_loss"]*max(1.,component_mass),metrics["phase_loss"]*max(1.,phase_mass),
                 metrics['curve_loss']*mass,loss.detach()*budget,metrics['future_configuration_loss']*mass))
@@ -1311,9 +1515,10 @@ def _train(args):
             seen_samples+=len(batch["input_ids"]);seen_tokens+=tokens
             boundary=(batch_index+1)%args.grad_accumulation==0 or batch_index+1==len(loader)
             if boundary:
+                if recent is not None:
+                    update_start = recent.mark()
                 scaler.unscale_(optimizer)
-                for parameter in trainable_parameters:
-                    if parameter.grad is not None:parameter.grad.mul_(1024./max(1.,group_mass+group_mechanics_mass))
+                _rescale_gradients(trainable_parameters, 1024./max(1.,group_mass+group_mechanics_mass), device)
                 if group_mechanics_mass>0 and group_mass==0:
                     # AdamW must not advance momentum/decay on the writing model for an aux-only update.
                     for name,parameter in model.named_parameters():
@@ -1327,7 +1532,15 @@ def _train(args):
                 for group in optimizer.param_groups:group["lr"]=args.lr*factor
                 if finite:
                     scaler.step(optimizer);state["optimizer_steps"]+=1
-                    epoch_loss_gpu+=group_metrics[0];epoch_mass+=group_mass
+                    if phrase_signal is not None:
+                        counter = (model.levare_phrase.writer_updates if args.finetune_scope == PHRASE_WRITER
+                                   else model.levare_phrase.selector_updates)
+                        counter.add_(phrase_signal)
+                    if levare_totals is not None:
+                        levare_totals += levare_pending
+                        if pending_human:
+                            model.levare_human_evidence.fill_(True)
+                    epoch_loss_gpu+=group_metrics[5 if phrase_training else 0];epoch_mass+=group_mass
                     running[:7]+=group_metrics[:7];running_mass+=group_mass
                     running_mechanics_mass+=group_mechanics_mass
                     if has_hand:
@@ -1344,14 +1557,40 @@ def _train(args):
                     emit("progress",stage="nonfinite_update_skipped",epoch=epoch,batch=batch_index+1,
                          optimizer_steps=state["optimizer_steps"],reason=reason)
                 scaler.update();optimizer.zero_grad(set_to_none=True)
+                if recent is not None:
+                    update_end = recent.mark()
                 group_metrics.zero_();group_finite.fill_(True)
+                if levare_pending is not None:
+                    levare_pending.zero_()
+                    pending_human = False
+                if phrase_signal is not None:
+                    phrase_signal.zero_()
                 group_mechanics_mass=0.
                 if has_hand:hand_group.zero_()
                 if has_intent:
                     intent_group.zero_()
                 group_mass=0.;group_time_mass=0.;group_component_mass=0.;group_phase_mass=0.;group_relation_mass=0.
                 state.update(epoch=epoch,batch_cursor=batch_index+1,update_attempts=attempt+1)
+            if track_peak_batch:
+                peak = torch.cuda.max_memory_allocated(device)
+                if peak > previous_peak:
+                    edit_rows = batch.get('levare_edit_example', ())
+                    peak_batch = dict(epoch=epoch+1, batch=batch_index+1, tokens=batch['input_ids'].size(1),
+                                      edit=bool(edit_rows and edit_rows[0]),
+                                      writer_pairs=len(batch.get('levare_writer_pairs', ())),
+                                      preference_pairs=len(batch.get('levare_preferences', ())),
+                                      gru_capture=model._training_gru.captures > previous_captures, bytes=peak)
+                elif peak_batch is not None and peak_batch['bytes'] != peak:
+                    peak_batch = None
             ended=time.perf_counter();compute_sec+=ended-now
+            if recent is not None:
+                edit_rows = batch.get('levare_edit_example', ())
+                recent.add(forward_start, backward_start, backward_end,
+                           update_start if boundary else None, update_end if boundary else None,
+                           wall=ended-previous, data_wait=now-previous, samples=len(batch['input_ids']),
+                           input_slots=batch['input_ids'].numel(), audio_tiles=len(batch['tile_frames']),
+                           edit=bool(edit_rows and edit_rows[0]), pairs=len(batch.get('levare_writer_pairs', ())),
+                           replay=model.auto_replay_mode)
             if boundary and ended-last_position>=5.:
                 emit('position',stage='training',epoch=epoch+1,batch=batch_index+1,total=len(loader),
                      optimizer_steps=state['optimizer_steps'],update_attempts=state['update_attempts'],
@@ -1359,7 +1598,10 @@ def _train(args):
                      epoch_processed_batches=batch_index+1-cursor)
                 last_position=ended
             if boundary and (state["update_attempts"]%args.log_interval==0 or batch_index+1==len(loader)):
+                sync_started = time.perf_counter()
                 _sync(device)
+                if recent is not None:
+                    recent.include_sync_wait(time.perf_counter() - sync_started)
                 values=running.cpu().tolist();flush_epoch();elapsed=time.perf_counter()-began
                 emit("progress",stage="training",epoch=epoch+1,batch=batch_index+1,total=len(loader),
                     epoch_elapsed_sec=time.perf_counter()-epoch_started,epoch_start_batch=cursor,
@@ -1383,6 +1625,8 @@ def _train(args):
                     data_sec=data_sec,compute_sec=compute_sec,compute_measurement="host_submission_wall_including_update_boundary_wait",
                     prefetch={"consumer_wait_sec":data_sec,"max_batches":1},elapsed_sec=elapsed,lr=optimizer.param_groups[0]["lr"],
                     audio_banks=dataset.audio_store.mapping_stats(),grad_norm=float(norm.detach()) if finite else None,**cuda_stats(device),
+                    **({'levare_peak_batch': peak_batch} if track_peak_batch else {}),
+                    **({'recent_training_timing': recent.summary()} if recent is not None else {}),
                     gpu_peak_bytes=(torch.cuda.max_memory_allocated(device) if device.type=="cuda" else
                                     torch.xpu.max_memory_allocated(device) if device.type=='xpu' else 0),
                     **supervision_audit())
@@ -1406,6 +1650,7 @@ def _train(args):
                          validation_nonphase_time_loss=model.validation_nonphase_time_loss,
                          validation_phase_loss=model.validation_phase_loss,
                          validation_curve_loss=model.validation_curve_loss,
+                         validation_curve_extremes=model.validation_curve_extremes,
                          validation_future_configuration_loss=model.validation_future_configuration_loss,
                          **getattr(model,'validation_intent_metrics',{}),
                          **({'validation_slide_geometry_loss': model.validation_slide_geometry_loss,
@@ -1450,6 +1695,7 @@ def _train(args):
                 validation_phase_loss=getattr(model,"validation_phase_loss",None),
                 validation_curve_loss=getattr(model,'validation_curve_loss',None),
                 validation_curve_mae=getattr(model,'validation_curve_mae',None),
+                validation_curve_extremes=getattr(model,'validation_curve_extremes',None),
                 validation_future_configuration_loss=getattr(model,'validation_future_configuration_loss',None),
                 **getattr(model,'validation_intent_metrics',{}),
                 **({'validation_slide_geometry_loss': model.validation_slide_geometry_loss,

@@ -29,6 +29,29 @@ def reference_attention():
 
 @unittest.skipUnless(torch.cuda.is_available(), 'CUDA is required for fused-backend regression')
 class AudioAttentionPrecision(unittest.TestCase):
+    def test_outer_checkpoint_reuses_attention_replay(self):
+        from torch.utils.checkpoint import checkpoint
+        from maichart.composer_v2 import model
+
+        torch.manual_seed(31)
+        layer = Attention(128, 2, local=True, normalization='qk_rms_v1').cuda()
+        layer.efficient_fp32_bias = True
+        data = torch.randn(2, 37, 128, device='cuda', requires_grad=True)
+        beats = torch.arange(37, device='cuda', dtype=torch.float32)[None].expand(2, -1)
+        def run(nested):
+            with patch.object(model, '_normalized_attention', wraps=model._normalized_attention) as calls:
+                with torch.autocast('cuda', torch.bfloat16):
+                    out = checkpoint(layer, data, data, query_beats=beats, key_beats=beats,
+                                     recompute_normalization=nested, use_reentrant=False)
+                gradients = torch.autograd.grad(out.float().square().mean(), (data, *layer.parameters()))
+                return out.detach(), gradients, calls.call_count
+        old, before, nested_calls = run(True)
+        new, after, calls = run(False)
+        self.assertLess(calls, nested_calls)
+        torch.testing.assert_close(new, old, rtol=0., atol=0.)
+        for actual, expected in zip(after, before, strict=True):
+            torch.testing.assert_close(actual, expected, rtol=1.e-5, atol=1.e-6)
+
     def test_large_key_offsets_keep_correct_gradients(self):
         torch.backends.cuda.matmul.allow_tf32 = False
         for dtype in (torch.bfloat16, torch.float16):

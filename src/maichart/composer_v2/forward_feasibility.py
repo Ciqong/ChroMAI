@@ -38,7 +38,7 @@ from maichart.generation.muri.touch_reachability import (
     validate_touch_reachability,
 )
 
-FORWARD_POLICIES = ("off", "hard_only_v1", "balanced_v1")
+FORWARD_POLICIES = ("off", "hard_only_v1", "balanced_v1", "proven_v1")
 MAX_TWO_HAND_LOCK_BEATS = Fraction(4, 1)
 
 
@@ -142,6 +142,14 @@ class ForwardFeasibilityGuard:
         self.min_same_head_sec = float(getattr(guard, "min_same_head_sec", 0.0))
         self.last_head_seconds = dict(getattr(guard, "last_head_seconds", {}))
         self.touch_layout_policy = getattr(guard, "touch_layout_policy", "open")
+        self._touch_pads = tuple(codec.tokens[i][2:] for i in codec.domains.get("<touch>", ()))
+        # A new beat needs only one possible continuation. For Touch the
+        # existing forward rule depends solely on its own head cooldown;
+        # connected Touch groups are judged after the event is complete.
+        witnesses = [self.last_head_seconds.get(self._cooldown_key(pad), -math.inf)
+                     for pad in self._touch_pads if pad in CENTERS]
+        self._earliest_touch_head = (min(witnesses) if witnesses and codec.ids.get("N:touch") in codec.kind_ids
+                                     else None)
         self.intercept_tap_on_slide = bool(getattr(guard, "intercept_tap_on_slide", False))
         self.intercept_slide_head_tap = bool(getattr(guard, "intercept_slide_head_tap", False))
         cfg = getattr(guard, "config", None)
@@ -352,16 +360,22 @@ class ForwardFeasibilityGuard:
                 active_pts.append((pos, tan, merge_kind))
         return [item[0] for item in active_pts]
 
-    def _pad_in_cooldown(self, pad_name: str, second: float) -> bool:
-        if self.min_same_head_sec <= 0.0:
-            return False
-        key = (
+    def _cooldown_key(self, pad_name: str) -> str:
+        return (
             f"A{pad_name}"
             if self.touch_layout_policy == "legacy_two_heads" and pad_name.isdigit()
             else pad_name
         )
-        prior = self.last_head_seconds.get(key)
+
+    def _pad_in_cooldown(self, pad_name: str, second: float) -> bool:
+        if self.min_same_head_sec <= 0.0:
+            return False
+        prior = self.last_head_seconds.get(self._cooldown_key(pad_name))
         return prior is not None and (second - prior < self.min_same_head_sec - 1e-9)
+
+    def _has_open_touch(self, second: float) -> bool:
+        return self._earliest_touch_head is not None and (
+            self.min_same_head_sec <= 0. or second-self._earliest_touch_head >= self.min_same_head_sec - 1e-9)
 
     def _pad_held(self, elec_pad: str, second: float, *, is_slide_launch: bool = False) -> bool:
         if is_slide_launch:
@@ -557,10 +571,7 @@ class ForwardFeasibilityGuard:
                 yield ids["N:tap"]
 
         if "N:touch" in ids and ids["N:touch"] in self.codec.kind_ids:
-            touch_pads = [
-                self.codec.tokens[tid][2:] for tid in self.codec.domains.get("<touch>", ())
-            ]
-            if any(self._touch_viable(state, p) for p in touch_pads):
+            if any(self._touch_viable(state, p) for p in self._touch_pads):
                 yield ids["N:touch"]
 
         if "N:hold" in ids and ids["N:hold"] in self.codec.kind_ids:
@@ -572,12 +583,9 @@ class ForwardFeasibilityGuard:
                 yield ids["N:hold"]
 
         if "N:touch_hold" in ids and ids["N:touch_hold"] in self.codec.kind_ids:
-            touch_pads = [
-                self.codec.tokens[tid][2:] for tid in self.codec.domains.get("<touch>", ())
-            ]
             if any(
                 self._has_grid_duration(self._touch_hold_max_beats(state, p), allow_zero=True)
-                for p in touch_pads
+                for p in self._touch_pads
             ):
                 yield ids["N:touch_hold"]
 
@@ -598,7 +606,7 @@ class ForwardFeasibilityGuard:
             self._beat_open_cache[beat] = False
             return False
         # Time filtering needs any legal continuation, not every legal kind.
-        result = next(self._viable_kinds(beat), None) is not None
+        result = self._has_open_touch(sec) or next(self._viable_kinds(beat), None) is not None
         self._beat_open_cache[beat] = result
         return result
 
@@ -653,6 +661,12 @@ class ForwardFeasibilityGuard:
         if self.codec.phase_id in prefix:
             split = prefix.index(self.codec.phase_id)
             whole = int("".join(self.codec.digits[i] for i in prefix[1:split]))
+            phases = self.codec._phase_order
+            if phases:
+                first_sec = self._second_at(whole + phases[0])
+                if (first_sec >= 0. and self._has_open_touch(first_sec)
+                        and self._second_at(whole + phases[-1]) <= self.audio_end + 1e-8):
+                    return tuple(tid for tid in allowed if tid in self.codec.phases)
             filtered = tuple(
                 tid
                 for tid in allowed

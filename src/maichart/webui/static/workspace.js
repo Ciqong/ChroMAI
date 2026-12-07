@@ -39,6 +39,10 @@
     const search = compare
       ? `${nameOf('v2GeneratePhraseSearch')} · 每次最多比较 ${candidates} 种 · 偏好 ${nameOf('v2GeneratePhraseRankPolicy')}`
       : '逐步生成';
+    if (currentGenerationFamily() === "levare_v1") {
+      const review = document.getElementById("v2GenerateLevareReview")?.checked;
+      return `写谱方式 · ${search} · 成稿复核${review ? "开启" : "关闭"}`;
+    }
     const refine = !document.getElementById('v2GenerateSelfRefine')?.disabled && value('v2GenerateSelfRefine', 'off') !== 'off';
     return `写谱方式 · ${search}${refine ? ` · ${nameOf('v2GenerateSelfRefine')}` : ''}`;
   }
@@ -53,14 +57,14 @@
 
   function trainingResourcePayload(mode) {
     const settings = composerV2TrainingPayload();
-    const keys = ["device", "precision", "batch_size", "activation_checkpointing", "decoder_flash_attention",
-      "prepare_device", "cuda_memory_budget_gb", "finetune_scope"];
+    const keys = ["device", "precision", "batch_size", "training_window_events", "refresh_events", "activation_checkpointing", "decoder_flash_attention",
+      "prepare_device", "cuda_memory_budget_gb", "finetune_scope", "levare_preferences"];
     if (mode === "fresh") keys.push("d_model", "layers", "nhead", "dim_feedforward", "audio_layers", "song_layers",
       "ticks_per_beat", "max_tokens", "window_beats", "history_beats", "future_beats", "audio_backend");
     if (mode === "finetune") keys.push("audio_layers");
     if (mode !== "resume") keys.push("local_audio_block_beats", "music_context", "rhythm_structure", "onset_readout",
       "intensity_curve", "future_configuration_policy", "future_configuration_weight", "spatial_policy", "intent_policy", "hand_plan_policy");
-    return {mode, ...Object.fromEntries(keys.filter((key) => Object.hasOwn(settings, key)).map((key) => [key, settings[key]]))};
+    return {mode, model_family: settings.model_family, ...Object.fromEntries(keys.filter((key) => Object.hasOwn(settings, key)).map((key) => [key, settings[key]]))};
   }
 
   function showResourceEstimate(panel, payload, output) {
@@ -69,6 +73,9 @@
     const notes = [];
     let warning = false;
     const cudaModel = memory.device === "cuda";
+    if (memory.levare_edit_peak && ["cuda", "xpu"].includes(memory.device)) {
+      notes.push(memory.levare_preference_peak ? "上端含长片段、额外写谱及真人 A/B 双稿" : "上端按长片段、补写或构思对照粗估");
+    }
     const xpuModel = memory.device === "xpu";
     const cudaAudio = Boolean(memory.audio_peak_bytes);
     if (cudaModel || xpuModel || cudaAudio) {
@@ -135,7 +142,7 @@
     if (!enabled) return waitForInput("");
     const generating = mode === "generate";
     const payload = generating ? {
-      mode, device: value("v2GenerateDevice", "auto"),
+      mode, model_family: currentGenerationFamily(), device: value("v2GenerateDevice", "auto"),
       audio_device: value("v2GenerateAudioDevice", "auto"), inference_backend: value("v2GenerateInferenceBackend", "auto"),
       count: Number(value("v2GenerateCount", "1")),
       parallel: document.getElementById("v2GenerateParallel")?.disabled ? 1 : Number(value("v2GenerateParallel", "1")),
@@ -288,12 +295,12 @@
     const sources = typeof selectedDatasetItems === "function" ? selectedDatasetItems() : [];
     const modeLabel = {fresh: "从头训练", resume: "从断点继续训练", finetune: "已有模型加强训练"}[mode];
     const selectedFamily = value("modelFamily");
-    const limits = Number(value(selectedFamily==='chart_composer_v2'?'v2TrainMaxSteps':'maxSteps', 0));
+    const limits = Number(value(usesComposerV2Controls(selectedFamily)?'v2TrainMaxSteps':'maxSteps', 0));
     const formFamily = ["song_form_v1", "song_form_v2"].includes(selectedFamily);
     const streamFamily = selectedFamily === "chart_stream_v1";
     const composerFamily = selectedFamily === 'chart_composer_v1';
     const eventSetFamily = composerFamily && value('composerArchitectureProfile') === 'event_set_stream_v1';
-    const chartLimit = Number(value(selectedFamily==='chart_composer_v2'?'v2TrainLimitCharts':composerFamily?'composerLimitCharts':'formLimitCharts', 0));
+    const chartLimit = Number(value(usesComposerV2Controls(selectedFamily)?'v2TrainLimitCharts':composerFamily?'composerLimitCharts':'formLimitCharts', 0));
     list("trainingRunSummary", [
       `起点：${modeLabel}${mode !== "fresh" ? ` · ${value("trainingCheckpointPath").trim() || "尚未选择 checkpoint"}` : ""}`,
       sources.length ? `素材：${sources.map((item) => item.name || item.path).join("、")}` : `素材：当前单份清单 · ${value("manifestPath").trim() || "尚未准备"}`,
@@ -323,7 +330,7 @@
         `Slide / Touch / 细碎节奏倍率：${value("slideOversample")} / ${value("touchOversample")} / ${value("fineRhythmOversample")}`] : []),
       `输出目录：${value("checkpointDir")}`,
     ]);
-    if(selectedFamily==='chart_composer_v2')list("trainingRunSummary",[
+    if(usesComposerV2Controls(selectedFamily))list("trainingRunSummary",[
       `起点：${modeLabel}${mode!=="fresh"?` · ${value("trainingCheckpointPath").trim()||"尚未选择 checkpoint"}`:""}`,
       sources.length?`素材：${sources.map(item=>item.name||item.path).join("、")}`:`素材：${value("manifestPath").trim()||"尚未准备"}`,
       mode==='resume' ? '音乐与写法联动、局部写法及微调范围均继承 checkpoint。'
@@ -332,6 +339,7 @@
       ...(value('v2TrainIntentPolicy')==='phrase_intent_v1' ? ['编排构思学习 · 启用（实验）'] : []),
       ...(handPlanEnabled() ? [`手顺学习 · ${handPolicyNames[effectiveHandPolicy()]}`] : []),
       `前文纠错训练 · ${nameOf('v2TrainTimingRecovery')}`,
+      ...(value('v2TrainTrainingWindowEvents') ? [`每个训练片段最多 ${value('v2TrainTrainingWindowEvents')} 组目标事件`] : []),
       `总目标 ${value("v2TrainEpochs")} 轮 · 批大小 ${value("v2TrainBatchSize")} × 累积 ${value("v2TrainGradAccumulation")}（单步等效 ${Number(value("v2TrainBatchSize"))*Number(value("v2TrainGradAccumulation"))}） · 精度 ${nameOf("v2TrainPrecision")}`,
       `显存优化：${nameOf("v2TrainActivationCheckpointing")} · CUDA 预算 ${Number(value("v2TrainCudaMemoryBudgetGb")) > 0 ? `${value("v2TrainCudaMemoryBudgetGb")} GiB` : "自动"} · 音频内存缓存 ${value("v2TrainAudioCacheGb", "0.25")} GiB`,
       `学习率 ${value("v2TrainLr")} · ${nameOf("v2TrainLrSchedule")}${value("v2TrainLrSchedule")!=="constant" && Number(value("v2TrainLrDecayEndStep"))>0 ? ` · 第 ${value("v2TrainLrDecayEndStep")} 步降至下限` : ""} · 音频特征 ${nameOf("v2TrainAudioBackend")}`,
@@ -342,12 +350,12 @@
       ...(mode!=='resume' && value('v2TrainValidationSource')!=='off' && (value('v2TrainValidationSource')!=='auto' || Number(value('v2TrainHoldoutFraction'))>0)
         ? [`每轮验证批次 ${Number(value('v2TrainValidationMaxBatches')) || '全部'}`] : []),
       `输出目录：${value("checkpointDir")}`]);
-    updateResourceEstimate("training", selectedFamily === "chart_composer_v2", mode);
+    updateResourceEstimate("training", usesComposerV2Controls(selectedFamily), mode);
     const hint = $("#trainingRunHint");
     const problems = [];
     if (mode !== "fresh" && !value("trainingCheckpointPath").trim()) problems.push("先选择已有模型并检查兼容性。");
     if (Number(value("prepLimit")) > 0) problems.push(`当前设置了 ${value("prepLimit")} 首素材上限，正式训练前请确认。`);
-    if (limits > 0 || ((formFamily || selectedFamily==='chart_composer_v2') && chartLimit > 0)) problems.push("当前设置了短跑上限，完成不代表已经跑完整个训练集。");
+    if (limits > 0 || ((formFamily || usesComposerV2Controls(selectedFamily)) && chartLimit > 0)) problems.push("当前设置了短跑上限，完成不代表已经跑完整个训练集。");
     if (hint) { hint.textContent = problems.join(" ") || "确认以上来源、轮数与输出目录后开始训练。"; hint.classList.toggle("warn", problems.length > 0); }
 
     const curve = checked("intensityCurveEnabled");
@@ -375,7 +383,7 @@
       `无理处理：${detection ? nameOf("conflictRepairMode") : "关闭"}`,
       `输出：${value("outputPath")}`,
     ]);
-    if(typeof currentGenerationFamily==="function" && currentGenerationFamily()==="chart_composer_v2")list("generationRunSummary",[
+    if(typeof currentGenerationFamily==="function" && usesComposerV2Controls(currentGenerationFamily()))list("generationRunSummary",[
       `歌曲：${value("audioPath").trim()||"尚未选择音频"}`,
       `模型：${value("checkpointPath").trim()||"尚未选择 checkpoint"}`,
       `目标等级 ${value("level")} · 生成 ${value("v2GenerateCount","1")} 张完整谱面${Number(value("v2GenerateCount","1"))>1?`（并行 ${Math.min(Number(value("v2GenerateCount","1")),Number(value("v2GenerateParallel","1")))}）`:""} · 种子 ${value("seed").trim()||"自动"}`,
@@ -387,8 +395,8 @@
       (typeof ComposerReferenceTempo !== "undefined" && ComposerReferenceTempo.current())
         ? document.getElementById("v2ReferenceActive").textContent
         : `时钟：${value("tempoMap").trim()?"手动 tempo map 优先":value("bpm").trim()?`手动 BPM ${value("bpm").trim()}`:`BPM 自动（${nameOf("v2GenerateTempoDetection")}）`} · ${document.getElementById('v2GenerateAutoFirst')?.checked?'第一拍自动对准':`手动首拍 ${value("first")} 秒`}`,
-      `输出：${value("outputPath")||"outputs/composer_v2/maidata.txt"}；附带报告 .composer_v2.json`]);
-    updateResourceEstimate("generation", currentGenerationFamily() === "chart_composer_v2", "generate");
+      `输出：${value("outputPath") || (currentGenerationFamily() === "levare_v1" ? "outputs/levare_v1/maidata.txt" : "outputs/composer_v2/maidata.txt")}；附带报告 .composer_v2.json`]);
+    updateResourceEstimate("generation", usesComposerV2Controls(currentGenerationFamily()), "generate");
     advancedCount("training");
   }
 
@@ -415,7 +423,12 @@
       select.dataset.signature = signature;
       select.replaceChildren(...(options.length ? options.map((task) => {
         const option = document.createElement("option"); option.value = task.task_id;
-        option.textContent = `${taskLabels[task.kind] || task.kind} · ${stateLabels[task.status] || task.status} · ${task.task_id}`;
+        const label = task.result?.model_family === "levare_v1" && task.kind === "composer_v2_train"
+          ? "Levare v1 训练"
+          : task.result?.model_family === "levare_v1" && task.kind === "composer_v2_generate"
+          ? "Levare v1 生成"
+          : taskLabels[task.kind] || task.kind;
+        option.textContent = `${label} · ${stateLabels[task.status] || task.status} · ${task.task_id}`;
         return option;
       }) : [new Option("暂无任务", "")]));
     }

@@ -41,7 +41,19 @@ class ComposerV2Config:
     spatial_policy: str = 'off'
     intent_policy: str = 'off'
     hand_plan_policy: str = 'off'
+    family: str = 'chart_composer_v2'
+    levare_action_grounding: bool = False
+    levare_action_selection: bool = False
+    levare_phrase_codes: bool = False
     def __post_init__(self):
+        if type(self.levare_phrase_codes) is not bool or self.levare_phrase_codes and self.family != 'levare_v1':
+            raise ValueError('Unlabelled phrase codes require Levare')
+        if type(self.levare_action_selection) is not bool or self.levare_action_selection and not self.levare_action_grounding:
+            raise ValueError('Acoustic action selection requires grounded Levare actions')
+        if type(self.levare_action_grounding) is not bool or self.levare_action_grounding and self.family != 'levare_v1':
+            raise ValueError('Action grounding requires Levare')
+        if self.family not in ('chart_composer_v2','levare_v1') or self.family == 'levare_v1' and self.sequence_policy != 'continuous_events_v1':
+            raise ValueError('Invalid model family or sequence policy')
         from .hand_plan import CHOICES as HAND_PLANS
         if self.hand_plan_policy not in HAND_PLANS[1:] or (self.hand_plan_policy!='off' and self.sequence_policy!='continuous_events_v1'):
             raise ValueError('手顺预判需要连续事件模型及有效策略')
@@ -74,8 +86,8 @@ class ComposerV2Config:
         if (type(self.local_audio_block_beats) is not int or self.local_audio_block_beats not in (1, 2)
                 or (self.local_audio_block_beats != 1 and self.sequence_policy != 'continuous_events_v1')):
             raise ValueError('Two-beat audio sharing requires continuous events')
-        from .intensity import POLICY as CURVE_POLICY
-        if self.intensity_policy not in ('off',CURVE_POLICY) or (self.intensity_policy!='off' and self.sequence_policy!='continuous_events_v1'):
+        from .intensity import POLICIES as CURVE_POLICIES
+        if self.intensity_policy not in ('off',*CURVE_POLICIES) or (self.intensity_policy!='off' and self.sequence_policy!='continuous_events_v1'):
             raise ValueError('Intensity curves require continuous events')
         if self.d_model%self.nhead or min(self.d_model,self.layers,self.nhead,self.dim_feedforward,self.window_beats,self.max_tokens)<1:
             raise ValueError('Invalid Composer v2 dimensions')
@@ -90,7 +102,17 @@ class ComposerV2Config:
         from .rhythm_structure import POLICIES
         if self.structure_policy not in POLICIES or (self.structure_policy != 'off' and self.sequence_policy != 'continuous_events_v1'):
             raise ValueError('Rhythm structure requires continuous events')
-    def to_dict(self):return asdict(self)
+    def to_dict(self):
+        value = asdict(self)
+        if self.family == 'chart_composer_v2':
+            value.pop('family')
+        if not self.levare_action_grounding:
+            value.pop('levare_action_grounding')
+        if not self.levare_action_selection:
+            value.pop('levare_action_selection')
+        if not self.levare_phrase_codes:
+            value.pop('levare_phrase_codes')
+        return value
     @classmethod
     def from_dict(cls,value):return cls(**{'condition_policy':'level_only_v1','sequence_policy':'window_v1','audio_layers':2,
                                          'attention_normalization':'off',**value})
@@ -102,12 +124,18 @@ def positions(values,width):
     return torch.stack((angle.sin(),angle.cos()),-1).flatten(-2)[...,:width]
 
 
-def _stable_biased_attention(query, key, value, mask, causal):
+def _stable_biased_attention(query, key, value, mask, causal, efficient=False):
     from torch.nn.attention import SDPBackend, sdpa_kernel
 
-    with torch.autocast('cuda', enabled=False), sdpa_kernel(SDPBackend.MATH):
+    efficient = efficient and not torch.are_deterministic_algorithms_enabled()
+    backends = [SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH] if efficient else SDPBackend.MATH
+    with torch.autocast('cuda', enabled=False), sdpa_kernel(backends):
+        bias = mask.float()
+        if efficient and bias.stride(-2) % 8:
+            # The CUDA kernel accepts arbitrary key lengths with an aligned row stride.
+            bias = F.pad(bias, (0, (-bias.size(-1)) % 8))[..., :bias.size(-1)]
         return F.scaled_dot_product_attention(
-            query.float(), key.float(), value.float(), attn_mask=mask.float(),
+            query.float(), key.float(), value.float(), attn_mask=bias,
             dropout_p=0., is_causal=causal).to(query.dtype)
 
 
@@ -120,14 +148,15 @@ def _normalized_qk(query, key):
     return _rms_unit(query), _rms_unit(key)
 
 
-def _normalized_attention(query, key, value, mask, causal, stable):
+def _normalized_attention(query, key, value, mask, causal, stable, efficient=False):
     query, key = _normalized_qk(query, key)
     if stable:
-        return _stable_biased_attention(query, key, value, mask, causal)
+        return _stable_biased_attention(query, key, value, mask, causal, efficient)
     return F.scaled_dot_product_attention(query, key, value, attn_mask=mask, dropout_p=0., is_causal=causal)
 
 
 class Attention(nn.Module):
+    efficient_fp32_bias = False
     pack_projections = False
     _inference_qkv = None
 
@@ -162,7 +191,8 @@ class Attention(nn.Module):
         return tuple(self.split(part) for part in F.linear(value,*self._inference_qkv).chunk(3,dim=-1))
 
     def forward(self,query,memory=None,*,kv=None,key_mask=None,causal=False,past_length=0,query_beats=None,key_beats=None,
-                projected_query=None, key_normalized=False, prepared_mask=None):
+                projected_query=None, key_normalized=False, prepared_mask=None, recompute_normalization=True,
+                beat_features=None):
         if projected_query is not None:
             q=projected_query
             k,v=kv
@@ -177,7 +207,7 @@ class Attention(nn.Module):
         if causal and not implicit_causal and not (q.size(-2)==1 and past_length+1==k.size(-2)):
             allowed=torch.arange(k.size(-2),device=q.device)[None,:] <= (torch.arange(q.size(-2),device=q.device)[:,None]+past_length)
             mask=allowed[None,None] if mask is None else mask&allowed[None,None]
-        mask = prepared_mask if prepared_mask is not None else self.beat_mask(mask,query_beats,key_beats,q.dtype)
+        mask = prepared_mask if prepared_mask is not None else self.beat_mask(mask,query_beats,key_beats,q.dtype,beat_features)
         # Fused low-precision backward loses softmax's zero-sum score gradient
         # when audio keys acquire a large common offset. The resulting error
         # is amplified by those keys, even with finite losses and gradient clipping.
@@ -191,31 +221,37 @@ class Attention(nn.Module):
             # Fixed RMS normalization bounds content logits by sqrt(dim).
             # Recompute normalization and attention together so long batches
             # do not retain both raw and normalized Q/K buffers per layer.
-            if torch.is_grad_enabled() and q.is_cuda:
+            if torch.is_grad_enabled() and q.is_cuda and recompute_normalization:
                 from torch.utils.checkpoint import checkpoint
-                attended = checkpoint(_normalized_attention, q, k, v, mask, implicit_causal, biased_training,
+                attended = checkpoint(_normalized_attention, q, k, v, mask, implicit_causal, biased_training, self.efficient_fp32_bias,
                                       use_reentrant=False, preserve_rng_state=False)
             else:
-                attended = _normalized_attention(q, k, v, mask, implicit_causal, False)
+                attended = _normalized_attention(q, k, v, mask, implicit_causal, biased_training, self.efficient_fp32_bias)
         elif biased_training:
             from torch.utils.checkpoint import checkpoint
             # Recompute only attention probabilities rather than retaining an
             # FP32 query-by-key matrix for every audio/decoder layer.
-            attended = checkpoint(_stable_biased_attention, q, k, v, mask, implicit_causal,
+            attended = checkpoint(_stable_biased_attention, q, k, v, mask, implicit_causal, self.efficient_fp32_bias,
                                   use_reentrant=False, preserve_rng_state=False)
         else:
             attended=F.scaled_dot_product_attention(q,k,v,attn_mask=mask,dropout_p=0.,is_causal=implicit_causal)
         return self.out(attended.transpose(1,2).reshape(query.shape))
 
-    def beat_mask(self, mask, query_beats, key_beats, dtype):
+    def beat_features(self, query_beats, key_beats):
+        gap = key_beats[:, None, :] - query_beats[:, :, None]
+        past, future = (-gap).clamp_min(0), gap.clamp_min(0)
         if hasattr(self,'relative_beat'):
-            gap=key_beats[:,None,:]-query_beats[:,:,None]
-            features=torch.stack((torch.log1p((-gap).clamp_min(0)),torch.log1p(gap.clamp_min(0))),-1)
+            return torch.stack((torch.log1p(past), torch.log1p(future)), -1)
+        return past[:, None], future[:, None]
+
+    def beat_mask(self, mask, query_beats, key_beats, dtype, features=None):
+        if hasattr(self,'relative_beat'):
+            if features is None:
+                features = self.beat_features(query_beats, key_beats)
             bias=torch.einsum('bqkf,hf->bhqk',features,self.relative_beat)
         elif self.local:
-            gap=key_beats[:,None,:]-query_beats[:,:,None]
-            bias=-(F.softplus(self.past)[None,:,None,None]*(-gap[:,None]).clamp_min(0)
-                   +F.softplus(self.future)[None,:,None,None]*gap[:,None].clamp_min(0))
+            past, future = self.beat_features(query_beats, key_beats) if features is None else features
+            bias=-(F.softplus(self.past)[None,:,None,None]*past + F.softplus(self.future)[None,:,None,None]*future)
         else:
             return mask
         return (bias.masked_fill(~mask,-torch.inf) if mask is not None else bias).to(dtype)
@@ -307,7 +343,8 @@ class DecoderBlock(nn.Module):
         state['unit_length'] = length
         return unit[..., :length, :]
 
-    def forward(self,x,condition,token_mask,beats,audio,*,state=None,groups=None,right_padded=False,step_clock=None):
+    def forward(self,x,condition,token_mask,beats,audio,*,state=None,groups=None,right_padded=False,step_clock=None,
+                beat_geometry=None, recompute_attention=True):
         value=self.norms[0](x+condition[:,None])
         if state is not None:
             q=None
@@ -333,7 +370,7 @@ class DecoderBlock(nn.Module):
         else:
             # With right padding, active causal queries cannot see the padded suffix.
             mask = None if self.training and self.flash_self_attention and right_padded else token_mask
-            attended=self.self_attention(value,value,key_mask=mask,causal=True)
+            attended=self.self_attention(value,value,key_mask=mask,causal=True,recompute_normalization=recompute_attention)
         x=x+self.drop(attended)
         local_kv=self.local_memory(audio,state)
         query=self.norms[1](x+condition[:,None])
@@ -341,20 +378,27 @@ class DecoderBlock(nn.Module):
             attended=self.local_attention.read_audio_step(query,local_kv,audio['local_mask'],beats,
                 audio['local_beats'],groups,step_clock,state.setdefault('local_step',{}))
         elif groups is None:
-            attended=self.local_attention(query,kv=local_kv,key_mask=audio['local_mask'],query_beats=beats,key_beats=audio['local_beats'])
+            attended=self.local_attention(query,kv=local_kv,key_mask=audio['local_mask'],query_beats=beats,key_beats=audio['local_beats'],
+                recompute_normalization=recompute_attention)
         elif isinstance(groups,int):
             # One incremental token reads one tile. Slices share cached memory;
             # packing, copying the whole K/V tile, and scattering are redundant.
             tile=slice(groups,groups+1)
             attended=self.local_attention(query,kv=tuple(v[tile] for v in local_kv),
-                key_mask=audio['local_mask'][tile],query_beats=beats,key_beats=audio['local_beats'][tile])
+                key_mask=audio['local_mask'][tile],query_beats=beats,key_beats=audio['local_beats'][tile],
+                recompute_normalization=recompute_attention)
         else:
             tiles,indices,valid=groups
             packed=query.flatten(0,1).index_select(0,indices.flatten()).reshape(*indices.shape,query.size(-1))
+            if beat_geometry is None:
+                key_mask = audio['local_mask'].index_select(0, tiles)
+                local_features = self.local_attention.beat_features(
+                    beats.flatten().index_select(0, indices.flatten()).reshape_as(indices),
+                    audio['local_beats'].index_select(0, tiles))
+            else:
+                key_mask, local_features, _ = beat_geometry
             attended=self.local_attention(packed,kv=tuple(v.index_select(0,tiles) for v in local_kv),
-                key_mask=audio['local_mask'].index_select(0,tiles),
-                query_beats=beats.flatten().index_select(0,indices.flatten()).reshape_as(indices),
-                key_beats=audio['local_beats'].index_select(0,tiles))
+                key_mask=key_mask, beat_features=local_features, recompute_normalization=recompute_attention)
             attended=(attended*valid[...,None]).flatten(0,1)
             attended=attended.new_zeros(query.numel()//query.size(-1),query.size(-1)).index_add(0,indices.flatten(),attended).reshape_as(query)
         x=x+self.drop(attended)
@@ -365,11 +409,15 @@ class DecoderBlock(nn.Module):
                 song_read=self.song_attention.read_audio_step(query,song_kv,audio['song_mask'],beats,
                     audio.get('song_beats'),None,step_clock,state.setdefault('song_step',{}))
             else:
-                song_read=self.song_attention(query,kv=song_kv,key_mask=audio['song_mask'],query_beats=beats,key_beats=audio.get('song_beats'))
+                song_read=self.song_attention(query,kv=song_kv,key_mask=audio['song_mask'],query_beats=beats,
+                    key_beats=audio.get('song_beats'), beat_features=beat_geometry[2] if beat_geometry is not None else None,
+                    recompute_normalization=recompute_attention)
             x=x+self.drop(song_read)
         return x+self.drop(self.ff(self.norms[3](x)))
 
     def local_memory(self,audio,state):
+        if state is None and 'writer_audio_kv' in audio:
+            return audio['writer_audio_kv'][self][0]
         local_kv=state.get('local_kv') if state is not None else None
         if local_kv is not None and local_kv[0].size(0)<audio['local'].size(0):
             # Within one context, newly discovered audio tiles only append.
@@ -383,6 +431,8 @@ class DecoderBlock(nn.Module):
         return local_kv
 
     def song_memory(self,audio,state):
+        if state is None and 'writer_audio_kv' in audio:
+            return audio['writer_audio_kv'][self][1]
         song_kv=state.get('song_kv') if state is not None else None
         if song_kv is None:
             song_kv=self.song_attention.memory(audio['song'])
@@ -391,12 +441,21 @@ class DecoderBlock(nn.Module):
 
 
 class ComposerV2(nn.Module):
-    def _training_block(self, layer, *args, **kwargs):
-        if (self.training and torch.is_grad_enabled() and getattr(self, 'activation_checkpointing', False)
-                and (getattr(self, 'activation_checkpointing_scope', 'all') != 'decoder' or isinstance(layer, DecoderBlock))):
-            from torch.utils.checkpoint import checkpoint
-            return checkpoint(layer, *args, use_reentrant=False, preserve_rng_state=True, **kwargs)
-        return layer(*args, **kwargs)
+    def _training_block(self, layer, *args, auxiliary=False, local_audio=False, **kwargs):
+        if not (self.training and torch.is_grad_enabled() and getattr(self, 'activation_checkpointing', False)):
+            return layer(*args, **kwargs)
+        scope = getattr(self, 'activation_checkpointing_scope', 'all')
+        mode = getattr(self, 'auto_replay_mode', 'default')
+        decoder = isinstance(layer, DecoderBlock)
+        replay = (scope == 'all' or (decoder and (scope == 'decoder' or auxiliary))
+                  or (local_audio and scope == 'decoder' and mode == 'local_audio'))
+        if not replay:
+            return layer(*args, **kwargs)
+        if scope == 'decoder' and decoder and mode == 'single_attention':
+            # The enclosing block already replays the attention during backward.
+            kwargs['recompute_attention'] = False
+        from torch.utils.checkpoint import checkpoint
+        return checkpoint(layer, *args, use_reentrant=False, preserve_rng_state=True, **kwargs)
 
     def __init__(self,config,codec):
         super().__init__();self.config=config;self.codec=codec;c=config;d=c.d_model
@@ -417,6 +476,7 @@ class ComposerV2(nn.Module):
         self.output_bias=nn.Parameter(torch.zeros(codec.vocab_size))
         self._song_cache={}
         self._structured_weight_cache={}
+        self._index_positions = None
         if c.future_configuration_policy == 'ordered_future_v1':
             from .ordered_configuration import HORIZONS, TARGET_DIM
             # Training-only readout. Preserve all old initialization RNG and
@@ -460,7 +520,7 @@ class ComposerV2(nn.Module):
                 t in ('[AT]','[END_EVENT]','[TGT]') or t.startswith('NUM:') for t in codec.tokens]),persistent=False)
         if c.intensity_policy!='off':
             from .intensity import IntensityContext
-            with torch.random.fork_rng(devices=[]):self.intensity=IntensityContext(d)
+            with torch.random.fork_rng(devices=[]):self.intensity=IntensityContext(d,c.intensity_policy)
         self.register_buffer('phase_targets',torch.tensor([t.startswith('F:') for t in codec.tokens]),persistent=False)
         self.register_buffer('time_tokens',torch.tensor([t.startswith(('T:','F:')) or t in ('[AT]','[PHASE]','[TIME_EXT]','[TIME_END]','[EOS]') or t.startswith('NUM:') for t in codec.tokens]),persistent=False)
         if c.onset_readout_policy != 'off':
@@ -516,6 +576,7 @@ class ComposerV2(nn.Module):
         return weight
     def _clear_inference_caches(self):
         self._song_cache.clear();self._structured_weight_cache.clear()
+        self._index_positions = None
         runtime=getattr(self,'_decoder_runtime',None)
         if hasattr(runtime,'reset'):
             runtime.reset()
@@ -558,7 +619,8 @@ class ComposerV2(nn.Module):
         beats=batch['local_beats'][:,::2]
         # An all-padding edge query has one neutral key, avoiding undefined attention.
         mask=mask.clone();mask[:,0]|=~mask.any(-1)
-        for layer in self.audio_blocks:local=self._training_block(layer,local,mask)
+        for layer in self.audio_blocks:
+            local = self._training_block(layer, local, mask, local_audio=True)
         return dict(local=local, local_mask=mask, local_beats=beats)
 
     def encode_beat_features(self, batch):
@@ -599,6 +661,8 @@ class ComposerV2(nn.Module):
         if hasattr(self,'intensity'):
             result['condition']=self.condition_context(batch)
             result['curve_rates'],result['curve_context']=self.intensity.plan(song,batch,training=self.training)
+            if 'curve_edit' in batch:
+                result['curve_context'] = batch['curve_edit'].resolve(result['curve_rates'], result['curve_context'])
         if hasattr(self, 'onset_readout') and batch.get('onset_strength', 1.) != 0:
             result['onset_scores'] = self.onset_readout(batch)
         if hasattr(self, 'intent') and batch.get('intent_mode', 'soft' if self.training else 'off') == 'soft':
@@ -640,6 +704,27 @@ class ComposerV2(nn.Module):
             keep[:,0]=True;known=known&keep
         values=values*known
         return self.condition(values)+self.condition_missing((~known).float())
+    def _music_projections(self, batch, cache, beats, start, saved):
+        # The sampler owns saved for one beat, one reference view and one draft.
+        # These inputs do not change while the decoder spells that note.
+        if saved is not None and 'beat_position' in saved:
+            return saved
+        values = {} if saved is None else saved
+        values['beat_position'] = positions(beats, self.config.d_model)
+        if hasattr(self, 'paired_music'):
+            offset = int(batch.get('paired_music_start', 0))
+            values['paired'] = self.paired_music(batch['paired_music_features'][:,start-offset:].float())
+        if hasattr(self, 'phase_position'):
+            from .rhythm_structure import phase_features
+            values['phase'] = self.phase_position(phase_features(beats, self.phase_harmonics))
+            values['trust'] = self.reference_trust(batch['reference_trust'].float())
+        if hasattr(self, 'reference_evidence') and batch.get('reference_evidence') is not None:
+            offset = int(batch.get('reference_evidence_start', 0))
+            values['reference'] = self.reference_evidence(batch['reference_evidence'][:,start-offset:].float())
+        if hasattr(self, 'intensity'):
+            values['curve'] = self.intensity(cache['curve_context'], batch, start=start)
+        return values
+
     def decode(self,batch,cache,*,incremental=True,return_future_hidden=False,decision_positions=None,button_queries=None,
                use_spatial_history=True):
         ids=batch['input_ids'];length=ids.size(1)
@@ -649,17 +734,35 @@ class ComposerV2(nn.Module):
             state={'length':0,'layers':[{} for _ in self.decoder]}
         start=state['length'] if use_cache else 0
         value=ids[:,start:];beats=batch['token_beats'][:,start:]
-        index=torch.arange(start,length,device=ids.device)[None].expand_as(value)
+        single = use_cache and value.numel() == 1 and batch.get('single_step_clock') is not None
+        # Avoid rebuilding sine/cosine and transferring a tile index for every component.
+        if use_cache and length <= self.config.max_tokens:
+            if self._index_positions is None or self._index_positions.size(0) < length:
+                capacity = min(self.config.max_tokens, max(64, 1 << (length-1).bit_length()))
+                grid = torch.arange(capacity, device=ids.device)
+                self._index_positions = positions(grid, self.config.d_model)
+            index_position = self._index_positions[None,start:length]
+        else:
+            index = torch.arange(start,length,device=ids.device)[None].expand_as(value)
+            index_position = positions(index,self.config.d_model)
+        saved = batch.get('step_music_projections') if single else None
+        music = self._music_projections(batch, cache, beats, start, saved)
         structured=hasattr(self,'phase_position')
         weight=self.token_weight() if structured else self.embedding.weight
         x=(F.embedding(value,weight,padding_idx=self.codec.pad_id) if structured else self.embedding(value))*math.sqrt(self.config.d_model)
-        x=x+positions(index,self.config.d_model)+positions(beats,self.config.d_model)
+        x=x+index_position+music['beat_position']
+        if self.config.family == 'levare_v1':
+            x = self.read_intentions(x, beats, batch, cache, start)
         writing_tiles=None
         if hasattr(self,'paired_music'):
-            offset=int(batch.get('paired_music_start',0))
-            x=x+self.paired_music(batch['paired_music_features'][:,start-offset:].float())
+            x=x+music['paired']
             tiles=batch['tile_ids_cpu']
-            indices=torch.tensor([row[start:] for row in tiles],device=x.device,dtype=torch.long)
+            if single:
+                if 'tile_index' not in music:
+                    music['tile_index'] = torch.full_like(value, tiles[0][start])
+                indices = music['tile_index']
+            else:
+                indices=torch.tensor([row[start:] for row in tiles],device=x.device,dtype=torch.long)
             writing_tiles=indices
             preview=cache['entry_context'][indices.clamp_min(0)]
             x=x+preview*(self.entry_query_tokens[value] & indices.ge(0))[...,None]
@@ -667,10 +770,9 @@ class ComposerV2(nn.Module):
             starts=torch.tensor([float(s) for s in batch.get('start_beat',[0.]*ids.size(0))],device=ids.device)
             x=x+positions(beats+starts[:,None],self.config.d_model)
         if structured:
-            from .rhythm_structure import phase_features
             # Sub-beat phase of each token's clock, its stream region (carry,
             # history, aligned reference, target) and the reference trust.
-            x=x+self.phase_position(phase_features(beats,self.phase_harmonics))
+            x=x+music['phase']
             codes=self.segment_code.index_select(0,value.flatten()).reshape_as(value)
             if start and 'last_segment' in state:
                 segment=torch.maximum(codes.cummax(1).values,state['last_segment'][:,None])
@@ -679,42 +781,76 @@ class ComposerV2(nn.Module):
             else:segment=codes.cummax(1).values
             if use_cache:state['last_segment']=segment[:,-1]
             x=x+self.segment(segment)
-            trust=self.reference_trust(batch['reference_trust'].float())
+            trust=music['trust']
             x=x+trust[:,None,:]*(segment==3)[...,None].to(trust.dtype)
-        if hasattr(self,'reference_evidence'):
-            evidence=batch.get('reference_evidence')
-            if evidence is not None:
-                offset=int(batch.get('reference_evidence_start',0))
-                x=x+self.reference_evidence(evidence[:,start-offset:].float())
-        if hasattr(self,'intensity'):
-            x=x+self.intensity(cache['curve_context'],batch,start=start)
+        if 'reference' in music:
+            x=x+music['reference']
+        if 'curve' in music:
+            x=x+music['curve']
         step_token=batch.get('single_step_token') if use_cache and value.numel()==1 else None
+        runtime=getattr(self,'_decoder_runtime',None)
+        history_step = getattr(runtime, 'history_step', None) if single and value.is_cuda else None
+        edit_inputs = cache.get('edit_input_features')
         rim_features=None
         if use_spatial_history and hasattr(self, 'spatial_history'):
-            spatial_state=state.setdefault('spatial', {}) if use_cache else None
-            spatial_frame=self.spatial_history.scan(value,beats,batch['token_mask'][:,start:],
-                                                    start=start,state=spatial_state)
-            if step_token not in self.spatial_history.timing_only_ids:
-                single_cpu=use_cache and value.device.type=='cpu' and value.numel()==1
-                spatial_context,rim_features=self.spatial_history.features(spatial_frame,beats,single_cpu=single_cpu,
-                    context_only=step_token is not None and step_token not in self.spatial_history.rim_kind_ids)
-                if spatial_context is not None:
-                    x=x+self.spatial_history.context(spatial_context.to(x.dtype))
+            if edit_inputs is not None and 'disk' in edit_inputs:
+                spatial_context, rim_features = edit_inputs['disk']
+            else:
+                spatial_state=state.setdefault('spatial', {}) if use_cache else None
+                visible = batch['token_mask'][:,start:]
+                captured = history_step(self.spatial_history, (value, beats, visible), spatial_state, start) if history_step else None
+                if captured is None:
+                    frame=self.spatial_history.scan(value,beats,visible,start=start,state=spatial_state)
+                spatial_context = None
+                if step_token not in self.spatial_history.timing_only_ids:
+                    context_only = step_token is not None and step_token not in self.spatial_history.rim_kind_ids
+                    if captured is not None:
+                        spatial_context, rim_features = captured
+                        if context_only:
+                            rim_features = None
+                    else:
+                        single_cpu=use_cache and value.device.type=='cpu' and value.numel()==1
+                        spatial_context,rim_features=self.spatial_history.features(frame,beats,single_cpu=single_cpu,
+                            context_only=context_only)
+                if edit_inputs is not None:
+                    edit_inputs['disk'] = spatial_context, rim_features
+            if spatial_context is not None:
+                x=x+self.spatial_history.context(spatial_context.to(x.dtype))
         x=self.dropout(x);condition=cache['condition'] if 'condition' in cache else self.condition_context(batch)
         groups=None
         if 'tile_ids_cpu' in batch:
             tiles=batch.get('local_tile_ids_cpu', batch['tile_ids_cpu'])
-            groups=(int(tiles[0][start]) if use_cache and ids.size(0)==1
-                    and length-start==1 and tiles[0][start]>=0 else query_groups(tiles,start,ids.device))
-        runtime=getattr(self,'_decoder_runtime',None)
-        accelerated=(runtime.step(x,condition,beats,batch['token_mask'],cache,state,groups)
-                     if runtime is not None and use_cache else None)
+            if edit_inputs is not None and 'groups' in edit_inputs:
+                groups = edit_inputs['groups']
+            else:
+                groups=(int(tiles[0][start]) if use_cache and ids.size(0)==1
+                        and length-start==1 and tiles[0][start]>=0 else query_groups(tiles,start,ids.device))
+                if edit_inputs is not None:
+                    edit_inputs['groups'] = groups
+        step = getattr(runtime, 'step', None) if use_cache else None
+        accelerated = step(x,condition,beats,batch['token_mask'],cache,state,groups) if step else None
         if accelerated is not None:
             x=accelerated
         else:
             state.pop('cuda_graph_tail',None)
-            for i,layer in enumerate(self.decoder):
+            beat_geometry = None
+            if self.training and self.config.family == 'levare_v1' and isinstance(groups, tuple):
+                # All layers read the same audio positions on this draft. Only
+                # their learned beat penalties differ. Edited prefixes get a new grid.
+                tiles, indices, _ = groups
+                packed_beats = beats.flatten().index_select(0, indices.flatten()).reshape_as(indices)
+                local = self.decoder[0].local_attention.beat_features(packed_beats, cache['local_beats'][tiles])
+                song = None
+                if len(self.decoder) > 1 and hasattr(self.decoder[1].song_attention, 'relative_beat'):
+                    song = self.decoder[1].song_attention.beat_features(beats, cache['song_beats'])
+                    if torch.is_autocast_enabled(x.device.type):
+                        song = song.to(torch.get_autocast_dtype(x.device.type))
+                beat_geometry = cache['local_mask'][tiles], local, song
+            layers = getattr(runtime, 'decoder_layers', self.decoder) if use_cache else self.decoder
+            for i,layer in enumerate(layers):
                 x=self._training_block(layer,x,condition,batch['token_mask'],beats,cache,
+                    beat_geometry=beat_geometry,
+                    auxiliary=batch.get('levare_auxiliary_decode', False) or batch.get('levare_preference_writer', False),
                     state=state['layers'][i] if use_cache else None,groups=groups,
                     right_padded=batch.get('right_padded_tokens',False),
                     step_clock=batch.get('single_step_clock') if isinstance(groups,int) and use_cache else None)
@@ -733,8 +869,12 @@ class ComposerV2(nn.Module):
         hand_bias=None
         if hasattr(self,'hand_plan'):
             hand_state=state.setdefault('hand',{}) if use_cache else None
-            hand_bias,planned,observed=self.hand_plan(normalized,value,start,hand_state,batch.get('mechanics_rows'),
-                                                        batch['token_mask'][:,start:])
+            mechanics = batch.get('mechanics_rows')
+            visible = batch['token_mask'][:,start:]
+            if history_step and mechanics is None:
+                hand_bias = history_step(self.hand_plan, (normalized, value, visible), hand_state, start)
+            if hand_bias is None:
+                hand_bias,planned,observed=self.hand_plan(normalized,value,start,hand_state,mechanics,visible)
             if 'hand_positions' in batch and not use_cache:
                 cache['hand_prediction']=(planned,observed)
             if hasattr(self,'hand_memory'):
@@ -789,6 +929,10 @@ class ComposerV2(nn.Module):
         if rim_features is not None:
             rim_bias=self.spatial_history.rim_bias(projected,score_rows(rim_features)).to(logits.dtype)
             logits.index_add_(-1,self.rim_button_ids,rim_bias)
+        if self.config.levare_phrase_codes:
+            bias = self.free_phrase_component_bias(beats, batch, cache)
+            if bias is not None:
+                logits.index_add_(-1, self.levare_phrase_components, score_rows(bias).to(logits.dtype))
         if intent_plan is not None and intent_plan.strength > 0.:
             candidates = self.intent.component_ids
             residual, strength = self.intent.residual(normalized, value, beats,
@@ -876,9 +1020,12 @@ class ComposerV2(nn.Module):
         auxiliary=loss.new_zeros(())
         if 'curve_rates' in output:
             from .intensity import curve_loss,AUX_WEIGHT
-            auxiliary=curve_loss(output['curve_rates'],batch)
+            auxiliary=curve_loss(output['curve_rates'],batch,enhanced=self.intensity.enhanced)
             objective=loss+AUX_WEIGHT*auxiliary
         else:objective=loss
+        if 'route_positions' in batch:
+            from .slide_route_learning import loss as route_loss
+            objective = objective + route_loss(logits, batch) / mass
         future_loss=loss.new_zeros(())
         if 'future_configuration_logits' in output and 'future_configuration_targets' in batch:
             prediction=output['future_configuration_logits'].float()
@@ -935,3 +1082,10 @@ class ComposerV2(nn.Module):
             objective=(objective*main_mass+AUX_WEIGHT*hand_sum)/total
             metrics.update(loss=objective.detach(),hand_plan_sum=hand_sum.detach(),hand_plan_mass=hand_mass.detach())
         return objective,metrics
+
+
+def build_model(config, codec):
+    if config.family == 'levare_v1':
+        from maichart.levare.model import Levare
+        return Levare(config, codec)
+    return ComposerV2(config, codec)

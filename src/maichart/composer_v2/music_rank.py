@@ -7,6 +7,46 @@ import torch
 
 from . import motion_writing
 
+_ATTACK_OFFSETS = np.array([-.10, -.06, -.03, -.01, 0., .01, .03, .06, .10])
+
+
+def attack_evidence(points, song, cache=None):
+    """Acoustic timing support and center strengths at the selected attacks.
+
+    Layout candidates share beat positions. Only the audio readout is reusable;
+    their marked heads and movement sequences still get separate scores.
+    """
+    if not points:
+        return .5, None
+    if cache is not None:
+        key = tuple(p.beat for p in points)
+        if key in cache:
+            return cache[key]
+    samples = getattr(song, '_phrase_flux', None)
+    if samples is None:
+        flux = np.maximum(np.asarray(song.audio.mel[:, 96], dtype=np.float32), 0.)
+        samples = song.audio.mel_times_sec, flux.astype(np.float64)
+        song._phrase_flux = samples
+    seconds = song.clock.at_floats(np.asarray([float(p.beat) for p in points]))
+    flux = np.interp((seconds[:, None] + _ATTACK_OFFSETS).ravel(), *samples).reshape(-1, len(_ATTACK_OFFSETS))
+    local = flux.max(1)
+    center = flux[:, 3:6].max(1)
+    timing = .5
+    if len(points) == 1:
+        if local[0] > 1e-8:
+            timing -= .5 * ((local[0]-center[0])/local[0])
+    else:
+        positive = local[local > 0]
+        scale = float(np.median(positive)) if len(positive) else 0.
+        if scale > 1e-8:
+            confidence = np.minimum(local / scale, 1.)
+            penalty = ((local-center) / np.maximum(local, 1e-8)) * confidence
+            timing -= .5 * penalty.mean()
+    result = float(timing), center
+    if cache is not None:
+        cache[key] = result
+    return result
+
 
 def prepare_song(sampler, dataset, song):
     """Only the small audio-only writing readout runs here, once per song."""
@@ -32,18 +72,13 @@ def prepare_song(sampler, dataset, song):
     song._rank_plan = head.fields, predicted, predicted[:-1].mean(0)
 
 
-def _accent(points, song):
+def _accent(points, strength):
     if len(points) < 3:
         return 0.
     accents = (motion_writing.CONTACT.index('chord'),motion_writing.CONTACT.index('break_head'))
     marked = np.array([any(i in motion_writing.contact(p.note_text)[0] for i in accents) for p in points])
     if not marked.any() or marked.all():
         return 0.
-    times = song.clock.at_floats(np.asarray([float(p.beat) for p in points]))
-    # The same transient readout for marked and unmarked heads.
-    frame_t, flux = song._phrase_flux
-    strength = np.interp((times[:,None] + np.array([-.01,0,.01])).ravel(),
-                         frame_t, flux).reshape(-1,3).max(1)
     scale = strength.max()
     return float((strength[marked].mean()-strength[~marked].mean())/scale) if scale > 1e-8 else 0.
 
@@ -90,12 +125,15 @@ def _agreement(prefix, points, song, start, stop):
     return (float(np.mean(parts)), len(parts)) if parts else (0., 0)
 
 
-def score(prefix, points, song, start, stop, timing, *, policy, complete_span=True):
+def score(prefix, points, song, start, stop, timing=None, *, policy, complete_span=True, attack_cache=None):
     inside = [p for p in points if start <= p.beat < stop]
+    acoustic_timing, strength = attack_evidence(inside, song, attack_cache)
+    if timing is None:
+        timing = acoustic_timing
     # Include the committed boundary head if it belongs to this musical interval.
     arrangement, spans = (_agreement(prefix, inside, song, start, stop)
                           if complete_span and policy=='music_plan_v1' else (0., 0))
-    accent = _accent(inside, song)
+    accent = _accent(inside, strength)
     value = .5 + .45 * (timing-.5) + .15 * accent + .40 * arrangement
     return value, dict(ranking_policy=policy, timing_support=timing,
                        accent_alignment=accent, local_motion_agreement=arrangement, comparable_intervals=spans)

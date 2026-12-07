@@ -28,11 +28,10 @@ def _digest(path):
 
 
 def _write(path, report):
+    from maichart.training.dataset_catalog import _write_json
     report['elapsed_sec'] = max(0., time.time() - report.setdefault('started_unix', time.time()))
     report['progress'] = batch_fraction(report)
-    temporary=path.with_suffix('.tmp')
-    temporary.write_text(json.dumps(report,ensure_ascii=False,indent=2,default=str),encoding='utf-8')
-    temporary.replace(path)
+    _write_json(path, report, default=str)
 
 
 def _emit(report, index):
@@ -98,7 +97,7 @@ def _parallel_chart(item,index,snapshot,digest,timing):
                 import torch
                 from .checkpoint import read,inspect_payload
                 from .codec import ComponentCodec
-                from .model import ComposerV2,ComposerV2Config
+                from .model import ComposerV2Config, build_model
                 from .audio import AudioFeatureStore
                 from .inference_runtime import configure_threads
                 configure_threads(item.cpu_threads,item.device,getattr(item,'cpu_parallelism',1))
@@ -106,7 +105,7 @@ def _parallel_chart(item,index,snapshot,digest,timing):
                 payload=read(snapshot);checked=inspect_payload(payload)
                 if not checked['can_generate']:raise ValueError(checked['error'])
                 config=ComposerV2Config.from_dict(checked['model_config'])
-                model=ComposerV2(config,ComponentCodec.from_dict(payload['codec'], explicit_taps=True))
+                model=build_model(config,ComponentCodec.from_dict(payload['codec'], explicit_taps=True))
                 model.load_state_dict(payload['model_state_dict'],strict=True)
                 model=model.to(item.device).eval()
                 # The parent has already completed MERT/native extraction and
@@ -209,6 +208,8 @@ def _preparation(args,config,device,report,manifest):
     from .generate import prepare_inputs
     def update(data):
         report['stage']=data['stage']
+        if data.get('timing_backend'):
+            report['timing_backend'] = data['timing_backend']
         _write(manifest,report);_emit(report,0)
     with progress_scope(args, GenerationProgress(args.seed,index=0,count=report['count'],emit=update)) as progress:
         progress.update(stage='preparing_audio',force=True)
@@ -220,7 +221,7 @@ def generate_batch(args):
     import torch
     from .checkpoint import read, inspect_payload
     from .codec import ComponentCodec
-    from .model import ComposerV2, ComposerV2Config
+    from .model import ComposerV2Config, build_model
     from .audio_metadata import resolve_chart_metadata
 
     if not 1<=args.count<=MAX_BATCH_COUNT:
@@ -234,15 +235,18 @@ def generate_batch(args):
     payload=read(checkpoint)
     checked=inspect_payload(payload)
     if not checked['can_generate']:raise ValueError(checked['error'])
-    device=args.device
-    if device=='auto':device='cuda' if torch.cuda.is_available() else 'cpu'
-    from .inference_runtime import configure_threads
+    if getattr(args, 'family', None) not in (None, checked['family']):
+        raise ValueError('生成时选择的模型族与检查点不同')
+    from .inference_runtime import configure_threads, generation_device
+    device = generation_device(args.device, getattr(args, 'inference_backend', 'auto'), torch.cuda.is_available())
     cpu_runtime=configure_threads(args.cpu_threads,device,parallel)
     if device=='cuda':
         from maichart.webui.startup_check import require_cuda
         require_cuda(torch)
     config=ComposerV2Config.from_dict(checked['model_config'])
-    default_designer='Composer v2 continuous' if config.sequence_policy=='continuous_events_v1' else 'Composer v2'
+    default_designer = ('ChroMAI Levare' if config.family == 'levare_v1' else
+                        'Composer v2 continuous' if config.sequence_policy == 'continuous_events_v1' else
+                        'Composer v2')
     raw_difficulty=getattr(args,'difficulty',None)
     chart_meta=resolve_chart_metadata(args.audio,level=args.level,
         title=getattr(args,'title',None),artist=getattr(args,'artist',None),
@@ -257,7 +261,7 @@ def generate_batch(args):
     # A manifest uniquely owns its directory and never overwrites an old batch.
     manifest.parent.mkdir(parents=True,exist_ok=True)
     if manifest.exists():raise ValueError('批量结果已存在，请选择新的目录')
-    report=dict(schema='composer-v2-batch-v1',status='preparing',count=int(args.count),parallel=parallel,
+    report=dict(schema='composer-v2-batch-v1',model_family=config.family,status='preparing',count=int(args.count),parallel=parallel,
         requested_parallel=getattr(args,'parallel',1),active=[],device=device,cpu_runtime=cpu_runtime,
         completed=0,failed=0,checkpoint=str(checkpoint),checkpoint_sha256=digest,
         optimizer_steps=checked['optimizer_steps'],audio=str(Path(args.audio).resolve()),
@@ -282,7 +286,7 @@ def generate_batch(args):
     try:
         if parallel==1:
             report['stage']='loading_model';_write(manifest,report);_emit(report,0)
-            model=ComposerV2(config,ComponentCodec.from_dict(payload['codec'], explicit_taps=True))
+            model=build_model(config,ComponentCodec.from_dict(payload['codec'], explicit_taps=True))
             model.load_state_dict(payload['model_state_dict'],strict=True);model=model.to(device).eval()
             prepared=_preparation(args,config,device,report,manifest)
             report['status']='running'

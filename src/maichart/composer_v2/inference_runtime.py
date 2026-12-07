@@ -3,6 +3,43 @@ import json
 import os
 
 
+INFERENCE_BACKENDS = ('auto', 'torch', 'cpu-int8', 'openvino-cpu', 'openvino-gpu')
+
+
+def generation_device(requested, backend, cuda_available):
+    if backend == 'cpu-int8':
+        if requested not in ('auto', 'cpu'):
+            raise ValueError('CPU 快速模式需要将写谱设备设为自动或 CPU。')
+        return 'cpu'
+    return ('cuda' if cuda_available else 'cpu') if requested == 'auto' else requested
+
+
+class CpuInt8Decoder:
+    """Runtime-only packed weights; loading, training and saves retain the original model."""
+    def __init__(self, decoder):
+        import torch
+        if torch.backends.quantized.engine == 'none':
+            raise ValueError('当前 PyTorch 缺少 CPU INT8 算子，请选择自动加速。')
+        self.source = decoder
+        self._packed = None
+        self.report = dict(requested='cpu-int8', selected='cpu-int8', precision='dynamic_int8',
+                           scope='inference_decoder_linear_layers', engine=torch.backends.quantized.engine)
+
+    def reset(self):
+        self._packed = None
+
+    @property
+    def decoder_layers(self):
+        if self._packed is None:
+            import torch
+            from torch.ao.quantization import quantize_dynamic
+            # Pack a layer at a time to bound peak RAM on machines doing CPU synthesis.
+            self._packed = torch.nn.ModuleList(
+                quantize_dynamic(layer, {torch.nn.Linear}, dtype=torch.qint8) for layer in self.source
+            )
+        return self._packed
+
+
 def available_cpus():
     try:
         return max(1,len(os.sched_getaffinity(0)))
@@ -46,6 +83,9 @@ def configure_model(model, args, device):
         from .cuda_decoder import CudaDecoderRuntime
         if torch.version.cuda is not None:
             runtime = CudaDecoderRuntime(model.decoder)
+    elif str(device) == 'cpu' and requested == 'cpu-int8':
+        runtime = CpuInt8Decoder(model.decoder)
+        print('composer_v2_acceleration '+json.dumps(runtime.report), flush=True)
     elif str(device) == 'cpu' and requested != 'torch':
         from .acceleration import openvino_devices
         if openvino_devices():

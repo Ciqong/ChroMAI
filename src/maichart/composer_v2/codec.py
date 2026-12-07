@@ -129,6 +129,14 @@ class ComponentCodec:
             '<duration>':{i for i,t in enumerate(tokens) if t.startswith('D:')}}
         self.kind_ids={self.ids['N:'+k] for k in KINDS if 'N:'+k in self.ids}
         self._allowed_cache={}
+        # Walk checkpoint grammar prefixes instead of rescanning every template
+        # for each new combination of pads and duration digits.
+        self._grammar = {}
+        for pattern in self.templates:
+            node = self._grammar
+            for field in pattern:
+                node = node.setdefault(field, {})
+        self._domain_field = {token: field for field, values in self.domains.items() for token in values}
 
     @classmethod
     def fit(cls,texts,ticks_per_beat=48,window_beats=16):
@@ -217,13 +225,19 @@ class ComponentCodec:
             answer=[self.ids['V:'+c] for c in '-+./:#0123456789' if _duration_prefix(kind,body+c)]
             if _duration_complete(kind,body):answer.append(self.ids['[END_DURATION]'])
             return tuple(sorted(answer))
-        allowed=set()
-        for pattern in self.templates:
-            if len(collapsed)>=len(pattern):continue
-            if all(value in self.domains[field] if field in self.domains else value==self.ids[field]
-                   for value,field in zip(collapsed,pattern) if value!='<duration>') and all(
-                       field=='<duration>' for value,field in zip(collapsed,pattern) if value=='<duration>'):
-                field=pattern[len(collapsed)];allowed.update(self.domains[field] if field in self.domains else (self.ids[field],))
+        nodes = [self._grammar]
+        for value in collapsed:
+            fields = ('<duration>',) if value == '<duration>' else (self.tokens[value], self._domain_field.get(value))
+            nodes = [node[field] for node in nodes for field in fields if field in node]
+            if not nodes:
+                break
+        allowed = set()
+        for node in nodes:
+            for field in node:
+                if field in self.domains:
+                    allowed.update(self.domains[field])
+                else:
+                    allowed.add(self.ids[field])
         answer=tuple(sorted(allowed))
         if len(self._allowed_cache)>8192:self._allowed_cache.clear()
         self._allowed_cache[key]=answer

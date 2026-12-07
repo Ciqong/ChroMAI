@@ -140,7 +140,7 @@ def selection_audits(manifests, workspace):
                 state = meta[name]
                 if state and (tasks[name] is None or state.get("started_at", "") > tasks[name].get("started_at", "")):
                     tasks[name] = state
-            if versions.get("model_family") == "chart_composer_v2" and versions.get("files") and all(
+            if versions.get("model_family") in {"chart_composer_v2", "levare_v1"} and versions.get("files") and all(
                 _snapshot_stamp(file) == stamp for group in ("files", "assets")
                 for file, stamp in versions.get(group, {}).items()
             ):

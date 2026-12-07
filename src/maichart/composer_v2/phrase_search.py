@@ -12,7 +12,6 @@ import time
 import hashlib
 import json
 import uuid
-import numpy as np
 from .defaults import GENERATION_DEFAULTS, AUDIO_WRITING_POLICIES
 
 
@@ -52,6 +51,8 @@ class CheckedEvent(tuple):
     def __new__(cls, point, ids, *, expected_guard, checked_guard):
         value = super().__new__(cls, (point, ids))
         value.expected_guard = expected_guard
+        value._prefix_size = len(expected_guard.prefix) if hasattr(expected_guard,'prefix') else None
+        value._last_entry = expected_guard.prefix[-1] if getattr(expected_guard,'prefix',None) else None
         value.checked_guard = checked_guard
         value._point_key = (point.beat, point.note_text)
         value._token_ids = tuple(ids)
@@ -60,7 +61,16 @@ class CheckedEvent(tuple):
 
 def checked_event_guard(candidate, guard):
     """Reuse a transition only while its input guard and bound event are intact."""
+    if not isinstance(candidate, CheckedEvent):
+        point,ids=candidate
+        proof=getattr(ids,'checked_transition',None)
+        if proof is None or proof._point_key!=(point.beat,point.note_text) or proof._token_ids!=tuple(ids):
+            return None
+        candidate=proof
     if not isinstance(candidate, CheckedEvent) or candidate.expected_guard is not guard:
+        return None
+    if candidate._prefix_size is not None and (len(guard.prefix)!=candidate._prefix_size or
+            guard.prefix and guard.prefix[-1] is not candidate._last_entry):
         return None
     point, ids = candidate
     if candidate._point_key != (point.beat, point.note_text) or candidate._token_ids != tuple(ids):
@@ -91,24 +101,8 @@ def timing_evidence(points, song, start, stop):
     Compare matched local neighborhoods, not the number of captured waveform
     peaks. This cannot decide whether an audible ornament should be charted.
     """
-    points = [p for p in points if start <= p.beat < stop]
-    if not points:
-        return .5
-    seconds = song.clock.at_floats(np.asarray([float(p.beat) for p in points]))
-    offsets = np.array([-.10, -.06, -.03, -.01, 0., .01, .03, .06, .10])
-    cached = getattr(song, '_phrase_flux', None)
-    if cached is None:
-        cached = (song.audio.mel_times_sec, np.maximum(np.asarray(song.audio.mel[:, 96], dtype=np.float32), 0.).copy())
-        song._phrase_flux = cached
-    flux = np.interp((seconds[:, None] + offsets).ravel(), *cached).reshape(-1, len(offsets))
-    local = flux.max(1)
-    center = flux[:, 3:6].max(1)
-    scale = float(np.median(local[local > 0])) if np.any(local > 0) else 0.
-    if scale <= 1e-8:
-        return .5
-    confidence = np.minimum(local / max(scale, 1e-8), 1.)
-    penalty = ((local-center) / np.maximum(local, 1e-8)) * confidence
-    return float(.5 - .5 * penalty.mean())
+    from .music_rank import attack_evidence
+    return attack_evidence([p for p in points if start <= p.beat < stop], song)[0]
 
 
 def _grammar_confidence(rows, probabilities, start, stop, *, score_scope='configuration'):
@@ -143,14 +137,14 @@ def _grammar_confidence(rows, probabilities, start, stop, *, score_scope='config
     return float(math.exp(max(mean_logprob, -20.))), float(mean_logprob), len(values), deterministic_tokens
 
 
-def rank(prefix, points, song, tempo, start, stop, *, motion_cache=None,
+def rank(prefix, points, song, tempo, start, stop, *, motion_cache=None, attack_cache=None,
          policy='music_flow_v1', score_scope='configuration', rows=None, probabilities=None, complete_span=True):
     if policy not in RANK_POLICIES:
         raise ValueError('Invalid phrase rank policy')
     if policy in MUSIC_POLICIES:
         from .music_rank import score
-        return score(prefix, points, song, start, stop, timing_evidence(points, song, start, stop),
-                     policy=policy, complete_span=complete_span)
+        return score(prefix, points, song, start, stop, policy=policy,
+                     complete_span=complete_span, attack_cache=attack_cache)
     if policy == 'comfort_v2':
         from .hand_flow import chirality_comfort
         comfort, coverage = chirality_comfort([*prefix, *points], tempo, song.clock,
@@ -234,11 +228,16 @@ def _trial_search(sampler, target, prefix, guard, primary, *, args, song, tempo,
         after = max(after, after_floor)
     start = max(Fraction(0), after)
     stop = min(end, start + look)
+    dataset = getattr(sampler, 'dataset', None)
+    if getattr(dataset, 'levare_stream', False):
+        stop, commit_until = dataset.trial_bounds(song, max(start, primary[0].beat), end)
+        commit = commit_until - start
     attempts = min(4, max(1, int(getattr(args, 'window_retries', 16))))
     skeleton = []
     trials = []
     began = time.perf_counter()
     motion_cache = OrderedDict()
+    attack_cache = {}  # One song, one pool; discard on commit, rollback or refresh.
     primary_probability=getattr(sampler,'last_probability_event',None)
     record=bool(getattr(args,'record_candidate_probabilities',False))
     work = dict(proposal_calls=0, native_window_checks=0, rank_calls=0,
@@ -318,10 +317,14 @@ def _trial_search(sampler, target, prefix, guard, primary, *, args, song, tempo,
                         point = active.codec.decode_points(ids)[0]
                     details = []
                     expected_guard = trial_guard if rows else guard
-                    work['native_window_checks'] += 1
                     call_began = time.perf_counter()
                     try:
-                        checked, reason = check_window(trial_guard, [point], details)
+                        checked = checked_event_guard((point,ids), trial_guard)
+                        if checked is None:
+                            checked = checked_event_guard((point,ids), expected_guard)
+                        if checked is None:
+                            work['native_window_checks'] += 1
+                            checked, reason = check_window(trial_guard, [point], details)
                     finally:
                         work['native_window_sec'] += time.perf_counter() - call_began
                     if checked is not None:
@@ -392,8 +395,13 @@ def _trial_search(sampler, target, prefix, guard, primary, *, args, song, tempo,
             work['rank_calls'] += 1
             call_began = time.perf_counter()
             score, components = rank(prefix, [r[0] for r in rows], song, tempo, start, stop,
-                                     motion_cache=motion_cache, policy=policy, score_scope=score_scope,
+                                     motion_cache=motion_cache, attack_cache=attack_cache, policy=policy, score_scope=score_scope,
                                      rows=rows, probabilities=probabilities)
+            if getattr(dataset, 'levare_stream', False):
+                from maichart.levare.review import rank_motion
+                penalty = rank_motion(prefix, [r[0] for r in rows], tempo, song, start, stop, motion_cache)
+                components = {**components, 'levare_hand_path_penalty': penalty}
+                score -= penalty
             work['rank_sec'] += time.perf_counter() - call_began
         trials.append(dict(rows=rows, guard_chain=guard_chain, complete=complete, ended=ended, reason=reason,
                            score=score, components=components, skipped=False,
@@ -465,10 +473,13 @@ def _trial_search(sampler, target, prefix, guard, primary, *, args, song, tempo,
             selected = count
             eligible.append(count)
     queued = []
+    # A recovery trial has its own evidence window. Preserve that decision boundary.
+    reuse_span = count > 1 and recovery_sampler is None and getattr(args, 'reuse_candidate_phrase', False)
     if selected is not None:
         rows = trials[selected]['rows']
         for row, (expected_guard, checked_guard) in zip(rows, trials[selected]['guard_chain']):
-            if queued and row[0].beat > start + commit:
+            beyond = row[0].beat >= stop if reuse_span else row[0].beat > start + commit
+            if queued and beyond:
                 break
             queued.append(CheckedEvent(*row, expected_guard=expected_guard, checked_guard=checked_guard))
     all_vetoed = bool(
@@ -479,6 +490,7 @@ def _trial_search(sampler, target, prefix, guard, primary, *, args, song, tempo,
     evidence = dict(start_beat=str(start), end_beat=str(stop),
                     start_sec=float(song.clock.at(start)), end_sec=float(song.clock.at(stop)),
                     selected=selected,mode=mode,ranking_policy=policy,
+                    commit_policy='scored_span' if reuse_span else 'rolling', queued_events=len(queued),
                     selection_basis=('preserve_primary_rest' if preserve_primary_rest
                                      else 'configuration_recovery' if recovery_evidence and recovery_evidence['used_alternative']
                                      else 'ranked_trials' if selected is not None else 'event_fallback'),

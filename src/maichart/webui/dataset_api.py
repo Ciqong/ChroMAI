@@ -314,7 +314,7 @@ class DatasetAPI:
             if (not isinstance(roles, list)
                     or any(not isinstance(p, str) or not p.strip() for p in roles)):
                 raise ValueError("仅练动作的来源必须是训练清单路径列表")
-            if roles and family != "chart_composer_v2":
+            if roles and family not in {"chart_composer_v2", "levare_v1"}:
                 raise ValueError("按来源练动作仅适用于 Composer v2")
             roles = [str(self._resolve(p)) for p in roles]
         # song_form_v1 consumes the same event-preprocessed source contract;

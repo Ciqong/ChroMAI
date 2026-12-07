@@ -103,7 +103,14 @@ def _cached_markers(text, bpm):
     return markers, errors
 
 
+def _copy_markers(text, bpm):
+    # External callers can edit nested parser dictionaries.
+    return deepcopy(_cached_markers(text, bpm))
+
+
 class EventGuard:
+    _markers = staticmethod(_copy_markers)
+
     def __init__(self, tempo, first, audio_end, *, min_same_head_sec=.05, intercept_tap_on_slide=False, intercept_slide_head_tap=False, touch_reachability_policy='off', touch_cohold_radius=180.0, touch_layout_policy='legacy_two_heads', physical_policy='legacy'):
         if physical_policy == 'legacy_report_v1':
             physical_policy = 'legacy'
@@ -162,16 +169,14 @@ class EventGuard:
                     cutoff=min(cutoff,onset-.3)
         return cutoff
 
-    @staticmethod
-    def _markers(text, bpm):
-        # Parser output contains mutable nested dictionaries/lists. Never expose
-        # the cached object to callers, including other guard instances.
-        return deepcopy(_cached_markers(text, bpm))
-
     def _lifetime(self, point):
         second = float(seconds_at_beat(point.beat, self.tempo, self.first))
         bpm = next(t.bpm for t in reversed(self.tempo) if t.beat <= point.beat)
-        markers, errors = self._markers(point.note_text, bpm)
+        # Read only; unlike _markers(), this internal query never gives a
+        # caller access to any mutable marker from the parser cache.
+        reader = self._markers
+        markers, errors = (_cached_markers(point.note_text, bpm) if reader is _copy_markers
+                           else reader(point.note_text, bpm))
         # Explicit timing brackets are measured by the existing parser.
         end = max((float(m.get('end_second', 0.)) for m in markers), default=0.) + second
         # Zero-duration Hold/TouchHold is an accepted source dialect. It has
@@ -179,7 +184,45 @@ class EventGuard:
         # for model history and let the native judge check ordinary conflicts.
         sustained = any(m['type'] in {'hold','touch_hold','slide','wifi'}
                         and float(m.get('end_second', 0.)) > _EPS for m in markers)
-        return second, max(second, end), sustained, errors
+        return second, max(second, end), sustained, deepcopy(errors) if errors else []
+
+    def cooldown_heads(self, beat):
+        """Actual onset labels that would fail the repeated-head check at beat."""
+        if self.min_same_head_sec <= 0. or not self.last_head_seconds:
+            return frozenset()
+        second = float(seconds_at_beat(beat, self.tempo, self.first))
+        blocked = {pad for pad, prior in self.last_head_seconds.items()
+                   if second - prior < self.min_same_head_sec - _EPS}
+        if self.touch_layout_policy == 'legacy_two_heads':
+            # Numbered buttons and their A sensors share one ledger entry.
+            return frozenset(pad for pad in blocked if not pad.isdigit()) | frozenset(
+                pad[1:] for pad in blocked if pad.startswith('A') and pad[1:].isdigit())
+        return frozenset(blocked)
+
+    def active_button_holds(self, beat):
+        """Candidate pads for an exact overlap probe, never a rejection by itself.
+
+        A committed chord's lifetime can be longer than an individual Hold.
+        Read each marker's own end and apply the static guard's release boundary.
+        """
+        second = float(seconds_at_beat(beat, self.tempo, self.first))
+        pads = set()
+        for point, onset, finish, sustained in self.prefix:
+            if not sustained or not onset-_EPS <= second < finish-_EPS:
+                continue
+            bpm = next(t.bpm for t in reversed(self.tempo) if t.beat <= point.beat)
+            markers, errors = self._markers(point.note_text, bpm)
+            if errors:
+                continue
+            for marker in markers:
+                if marker['type'] != 'hold' or marker.get('is_mine') or marker.get('track_mine'):
+                    continue
+                start = onset + float(marker['second'])
+                end = onset + float(marker['end_second'])
+                lane = marker.get('lane')
+                if end-start > _EPS and start-_EPS <= second < end-_EPS and lane in range(1,9):
+                    pads.add(str(lane))
+        return frozenset(pads)
 
     def accepts(self, point, *, protect_reported_hard=False):
         self.last_proposal=point
@@ -210,35 +253,36 @@ class EventGuard:
         # same native transaction as events containing sustained actions.
         context = [row[0] for row in active]
         self.checks += 1
-        def hard_keys(result, *, enforced_only=True):
-            if result is None: return frozenset()
-            return frozenset((issue.conflict_type, round(issue.time, 6),
-                     tuple((str(n.beat), n.raw) for n in issue.notes))
-                    for issue in result.conflicts_detected
-                    if issue.severity == 'hard' and (not enforced_only or
-                        self.enforced(issue)))
-        # Candidate time can change the active window without a commit. Keep
-        # only an immutable summary of the exact latest context/configuration.
-        key = (tuple((p.beat, p.note_text) for p in context),
-               tuple((t.beat, t.bpm) for t in self.tempo), self.first,
-               repr(self.config), self.intercept_tap_on_slide, self.intercept_slide_head_tap)
-        if self._before_cache is None or self._before_cache[0] != key:
-            before = detect_chart_conflicts(context, self.tempo, self.first, self.config) if context else None
-            self._before_cache = (key, hard_keys(before), hard_keys(before, enforced_only=False),
-                                  bool(before and before.coverage.get('parse_errors')))
-        _, before_enforced, before_all, _ = self._before_cache
         after = detect_chart_conflicts(context + [point], self.tempo, self.first, self.config)
         self.last_conflicts = [issue for issue in after.conflicts_detected if self.enforced(issue)]
         self.failure_conflicts=(self.failure_conflicts+self.last_conflicts)[-64:]
         if self.last_conflicts:
             self.failure_trials=(self.failure_trials+[(point,list(self.last_conflicts))])[-8:]
-        # Only an explicitly guided proposal requests this stronger check.
-        # Keep configured report/enforce behavior unchanged for all other
-        # generation proposals and for training recovery (the default call).
-        if protect_reported_hard and hard_keys(after,enforced_only=False)-before_all:
-            self._reject('guided_proposal_new_reported_hard_conflict')
-            return False
-        if after.coverage.get('parse_errors') or hard_keys(after) - before_enforced:
+        needs_baseline = self.last_conflicts or (protect_reported_hard and any(
+            issue.severity == 'hard' for issue in after.conflicts_detected))
+        if needs_baseline:
+            def keys(issues):
+                return frozenset((issue.conflict_type, round(issue.time, 6),
+                    tuple((str(n.beat), n.raw) for n in issue.notes))
+                    for issue in issues if issue.severity == 'hard')
+            # An empty set of candidate findings can never add a conflict,
+            # regardless of the prefix. Replay the prefix only for a finding.
+            key = (tuple((p.beat, p.note_text) for p in context),
+                   tuple((t.beat, t.bpm) for t in self.tempo), self.first,
+                   repr(self.config), self.intercept_tap_on_slide, self.intercept_slide_head_tap)
+            if self._before_cache is None or self._before_cache[0] != key:
+                before = detect_chart_conflicts(context, self.tempo, self.first, self.config) if context else None
+                issues = before.conflicts_detected if before else ()
+                self._before_cache = (key, keys(i for i in issues if self.enforced(i)), keys(issues))
+            _, before_enforced, before_all = self._before_cache
+            # Only guided proposals protect additional report-only findings.
+            if protect_reported_hard and keys(after.conflicts_detected) - before_all:
+                self._reject('guided_proposal_new_reported_hard_conflict')
+                return False
+            new_enforced = bool(keys(self.last_conflicts) - before_enforced)
+        else:
+            new_enforced = False
+        if after.coverage.get('parse_errors') or new_enforced:
             self._reject('new_miacode_runtime_hard_conflict')
             return False
         return True

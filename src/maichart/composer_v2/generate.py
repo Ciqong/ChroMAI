@@ -29,6 +29,7 @@ def parser():
     from .defaults import GENERATION_DEFAULTS
     from .tempo import read_tempo_map_argument
     result = argparse.ArgumentParser(description=__doc__)
+    result.add_argument("--family", choices=("chart_composer_v2","levare_v1"))
     for name in ('checkpoint', 'audio', 'output'):
         result.add_argument('--' + name, required=True)
     result.add_argument('--song-package', action='store_true', help='Export a playable maidata.txt and track audio, preserving a custom output name')
@@ -51,7 +52,7 @@ def parser():
     result.add_argument('--radar-style-guidance',action='store_true',
                         help='Enhance explicitly set peak density and note type preferences on continuous Radar/Style checkpoints')
     result.add_argument('--intensity-curve',default=None,help='Edited Composer v2 rate profile JSON; omitted uses the trained audio prediction')
-    result.add_argument('--intensity-strength',type=float,default=1.,help='Blend of edited and automatically predicted curves, 0–1')
+    result.add_argument('--intensity-strength',type=float,default=1.,help='Edited curve influence: 0 automatic, 1 soft edits, 2 exact edited rates')
     result.add_argument('--seed', type=int, default=0)
     result.add_argument('--temperature', type=float, default=GENERATION_DEFAULTS['temperature'],
                         help='Timing temperature and the default configuration temperature')
@@ -79,16 +80,24 @@ def parser():
     from .self_refine import SELF_REFINE_POLICIES
     result.add_argument('--self-refine',choices=SELF_REFINE_POLICIES,default=GENERATION_DEFAULTS['self_refine'],
         help='Experimental post-generation worst-span resampling under full suffix EventGuard check')
+    result.add_argument('--no-levare-review', dest='levare_review', action='store_false',
+        help='Keep the first draft from a Levare checkpoint for comparison')
     result.add_argument('--candidates', type=int, choices=(1, 2, 4), default=GENERATION_DEFAULTS['candidates'])
     from .phrase_search import PHRASE_MODES, RANK_POLICIES
     result.add_argument('--phrase-search', choices=('auto',*PHRASE_MODES), default='auto',
         help='auto: layout on continuous models, event on window models; layout: compare configurations on shared timings; hybrid: shared beat with free cardinality (+ joint branch at 4); joint: compare timing and configuration; event: fast single-event trials')
     result.add_argument('--phrase-rank-policy', choices=('auto',*RANK_POLICIES), default='auto',
         help='auto: music_flow_v1 on continuous models and comfort_v1 on window models; music_flow_v1 compares selected attacks and relative accents; music_plan_v1 also compares predicted local motions')
-    result.add_argument('--intent-mode', choices=('auto', 'off'), default='auto',
-        help='Use the checkpoint’s learned phrase intent when available, or disable it for a comparison run')
+    result.add_argument('--intent-mode', choices=('auto', 'off', 'learned'), default='auto',
+        help='Use the original intent behavior, disable it, or enable trained Levare unlabelled phrase codes')
+    result.add_argument('--intent-strength', type=float, default=1.,
+        help='Scale checkpoint phrase-intent feedback between zero and one')
+    result.add_argument('--intent-temperature', type=float, help='Levare intent variation, independent of note sampling (0–2)')
+    result.add_argument('--intent-top-p', type=float, help='Levare eligible intent sampling mass (0 < p <= 1)')
     result.add_argument('--phrase-beats',type=float,default=GENERATION_DEFAULTS['phrase_beats'])
     result.add_argument('--phrase-commit-beats',type=float,default=GENERATION_DEFAULTS['phrase_commit_beats'])
+    result.add_argument('--reuse-candidate-phrase', action='store_true',
+                        help='Commit the selected, scored phrase before comparing new candidates')
     result.add_argument('--count', type=int, default=GENERATION_DEFAULTS['count'], help='Number of complete charts with independent consecutive seeds')
     result.add_argument('--configuration-recovery',action=argparse.BooleanOptionalAction,
                         default=GENERATION_DEFAULTS['configuration_recovery'],
@@ -102,7 +111,8 @@ def parser():
     from .acceleration import AUDIO_DEVICES
     result.add_argument('--audio-device', choices=AUDIO_DEVICES, default='auto',
                         help='MERT device; auto prefers CUDA, then OpenVINO Intel GPU/NPU, then CPU')
-    result.add_argument('--inference-backend', choices=('auto','torch','openvino-cpu','openvino-gpu'), default='auto',
+    from .inference_runtime import INFERENCE_BACKENDS
+    result.add_argument('--inference-backend', choices=INFERENCE_BACKENDS, default='auto',
                         help='auto uses validated CUDA graphs on NVIDIA or compares available CPU/OpenVINO backends')
     result.add_argument('--cpu-threads', type=int, default=GENERATION_DEFAULTS['cpu_threads'],
                         help='CPU operator threads per process; 0 automatically budgets across parallel charts')
@@ -150,7 +160,13 @@ def _sample(logits, allowed, generator, temperature, top_p):
         if token >= 0:
             return token
         raise ValueError('Nonfinite component logits')
-    if not valid:
+    if values.is_cuda:
+        # Let the host wait once, for the chosen token. Invalid rows still
+        # produce the diagnostic below instead of entering multinomial as NaNs.
+        cuda_generator = generator if generator is not None else torch.cuda.default_generators[values.device.index]
+        rng_offset = cuda_generator.get_offset()
+        values = torch.where(valid, values, 0.)
+    elif not valid:
         raise ValueError('Nonfinite component logits')
     probabilities = torch.softmax(values / temperature, dim=-1)
     probabilities, order = torch.sort(probabilities, descending=True)
@@ -158,7 +174,14 @@ def _sample(logits, allowed, generator, temperature, top_p):
     probabilities = probabilities * keep
     probabilities = probabilities / probabilities.sum()
     selected = torch.multinomial(probabilities, 1, generator=generator)
-    return int(allowed.gather(0,order.gather(0,selected)).item())
+    token = allowed.gather(0, order.gather(0, selected))
+    if values.is_cuda:
+        token = torch.where(valid, token, -1)
+    result = int(token.item())
+    if values.is_cuda and result < 0:
+        cuda_generator.set_offset(rng_offset)
+        raise ValueError('Nonfinite component logits')
+    return result
 
 
 def _device_batch(item, device):
@@ -412,8 +435,10 @@ def generate(args, *, model_override=None, payload_override=None, audio_store_ov
         package_paths(args.audio, args.output, check=True)
     progress=get_progress(args)
     progress.update(force=True,stage='loading_checkpoint' if payload_override is None else 'generating')
-    strength=getattr(args,'intensity_strength',1.)
-    if not math.isfinite(strength) or not 0<=strength<=1:raise ValueError('intensity_strength must be in 0–1')
+    from .intensity import edit_strength
+    edit_strength(getattr(args,'intensity_strength',1.))
+    strength=getattr(args,'intent_strength',1.)
+    if not math.isfinite(strength) or not 0<=strength<=1:raise ValueError('intent_strength must be in 0–1')
     from .tail_guard import playability_options
     guard_settings = playability_options(args)
     from .forward_feasibility import validate_forward_feasibility
@@ -421,14 +446,13 @@ def generate(args, *, model_override=None, payload_override=None, audio_store_ov
         getattr(args,'forward_tap_on_slide_ms',None))
     from .self_refine import validate_self_refine
     validate_self_refine(getattr(args,'self_refine','off'))
+    from .inference_runtime import configure_threads, generation_device
+    device = generation_device(args.device, getattr(args, 'inference_backend', 'auto'), torch.cuda.is_available())
     if args.device == 'cuda':
         from maichart.webui.startup_check import require_cuda
         require_cuda(torch)
-    device=args.device
-    if device=='auto':device='cuda' if torch.cuda.is_available() else 'cpu'
-    from .inference_runtime import configure_threads
     args.cpu_runtime=configure_threads(getattr(args,'cpu_threads',0),device,getattr(args,'cpu_parallelism',1))
-    from .model import ComposerV2Config, ComposerV2
+    from .model import ComposerV2Config, build_model
     if args.temperature < 0 or not 0 < args.top_p <= 1:
         raise ValueError('temperature must be nonnegative and top_p in (0,1]')
     if args.max_events < 0 or getattr(args, 'window_retries', 16) < 1 or getattr(args, 'rollback_windows', 2) < 0:
@@ -446,8 +470,19 @@ def generate(args, *, model_override=None, payload_override=None, audio_store_ov
     if audit and payload_override is None and file_digest(args.checkpoint)!=digest:
         raise ValueError('Checkpoint changed during audit loading; use an epoch snapshot or retry')
     inspected = inspect_payload(payload)
+    if getattr(args,'family',None) and args.family != inspected.get('family'):
+        raise ValueError('生成时选择的模型族与检查点不同')
     if not inspected['can_generate']:
         raise ValueError(inspected['error'])
+    temperature, top_p = getattr(args, 'intent_temperature', None), getattr(args, 'intent_top_p', None)
+    if temperature is not None or top_p is not None:
+        from maichart.levare.phrase_codes import validate_sampling
+        validate_sampling(temperature, top_p)
+        if inspected['family'] != 'levare_v1':
+            raise ValueError('构思采样温度和 Top-p 仅适用于 Levare。')
+    if (getattr(args, 'intent_mode', 'auto') == 'learned'
+            and not inspected['generation_capabilities']['levare_phrase_codes']):
+        raise ValueError('此检查点尚未完成「学整段写法」和「听歌选写法」两步微调。')
     checkpoint_info=dict(path=str(Path(args.checkpoint).resolve()),optimizer_steps=inspected['optimizer_steps'],
         epoch=inspected['epoch'],inference_only=inspected['inference_only'],family=inspected['family'])
     if digest is not None:checkpoint_info['sha256']=digest
@@ -510,11 +545,12 @@ def generate(args, *, model_override=None, payload_override=None, audio_store_ov
     bpm=float(tempo[0].bpm)
     clock = TempoClock(tempo, first)
     progress.update(force=True,stage='loading_model' if model_override is None else 'generating')
-    model = model_override if model_override is not None else ComposerV2(config, codec)
+    model = model_override if model_override is not None else build_model(config, codec)
     if model_override is None:
         model.load_state_dict(payload['model_state_dict'], strict=True)
     if hasattr(model,'hand_memory'):
         model.hand_qualified=tuple(payload.get('hand_memory_qualified',()))
+    del payload  # Standalone generation can release the source checkpoint mapping now.
     model = model.to(device).eval()
     from .inference_runtime import configure_model
     configure_model(model, args, device)
@@ -675,11 +711,14 @@ def prepare_inputs(args,config,device,audio_store_override=None):
         args.cache_dir,backend=config.audio_backend,model_path=config.mert_model,
         device=audio_runtime(getattr(args,'audio_device','auto'),device))
     try:
-        progress.update(force=True,stage='preparing_audio')
+        progress.update(force=True,stage='preparing_audio',timing_backend=timing_report.get('backend', {}).get('name'))
         store.prepare(audio_path)
         audio=store.load(audio_path)
     finally:
         store.close()
+    if config.sequence_policy=='continuous_events_v1' and 'leading_silence' not in timing_report:
+        from .leading_silence import inspect_pcm
+        timing_report=dict(timing_report,leading_silence=inspect_pcm(audio_path))
     return tempo,first,timing_report,audio
 
 

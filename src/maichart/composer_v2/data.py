@@ -70,6 +70,7 @@ class ComposerV2Song:
     event_token_lengths: list[int] = field(default_factory=list)
     stream_cache_key: str | None = None
     learning_role: str = 'full'
+    history_token_offsets: np.ndarray | None = None
 
 
 class ComposerV2Dataset(Dataset):

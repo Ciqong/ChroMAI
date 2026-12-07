@@ -31,6 +31,20 @@ const during = view({status:'running', result:{epoch_target:20, composer_v2_trai
   composer_v2_validation:{scope:'checkpoint', started_unix:Date.now()/1000}}});
 assert.equal(card(during, '本轮预计剩余'), '约 51 分钟');
 const empty = view({status:'queued',result:{}});
+const timed = view({status:'running', result:{composer_v2_training_metrics:{...training,
+  recent_training_timing:{batches:120,wall_sec_per_batch:.91,forward_ms_per_batch:301.2,
+    backward_ms_per_batch:457.8,optimizer_ms_per_attempt:108.2,edit_batches:15,writer_pair_batches:30,
+    single_replay_batches:78,local_replay_batches:12}}}});
+assert.equal(card(timed,'反向传播（毫秒 / 批）'),'457.8');
+assert.equal(card(timed,'优化器（毫秒 / 次更新尝试）'),'108.2');
+assert.equal(card(timed,'补写批 / 构思对照批'),'15 / 30');
+assert.equal(card(timed,'低显存下重算局部音乐的批数'),'12');
+assert.equal(card(older,'反向传播（毫秒 / 批）'),undefined);
+const oldIntervals = [{...training, batch:120, optimizer_steps:20, data_sec:12, compute_sec:100},
+  {...training, batch:240, optimizer_steps:40, data_sec:24, compute_sec:208}];
+const legacySpeed = view({status:'running',result:{},logs:oldIntervals.map(row=>'composer_v2_progress '+JSON.stringify(row))});
+assert.equal(card(legacySpeed,'训练循环（秒 / 批）'),'1.000');
+assert.equal(card(legacySpeed,'计算与等待（秒 / 批）'),'0.900');
 assert.equal(card(empty, '固定片段非相位时序 loss'), '未记录');
 assert.equal(empty.validationHistory.length, 0);
 console.log('PASS: persisted/log-only validation, de-duplication, missing metrics and mid-epoch validation ETA.');

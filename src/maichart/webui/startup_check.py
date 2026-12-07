@@ -1,6 +1,7 @@
 """Check the actual WebUI interpreter before accepting expensive tasks."""
 import argparse
 import importlib
+import importlib.util
 from importlib import metadata
 import os
 import shlex
@@ -120,13 +121,37 @@ def install_command(report):
     return command
 
 
+def prepare_timing_packages():
+    """Install only missing optional detector components in this interpreter."""
+    from maichart.composer.beat_this_setup import automatic_setup_disabled
+    if automatic_setup_disabled():
+        return
+    packages = {'beat_this': 'beat-this==1.1.0', 'einops': 'einops>=0.8,<1',
+                'rotary_embedding_torch': 'rotary-embedding-torch==0.9.1',
+                'filelock': 'filelock>=3'}
+    missing = [requirement for module, requirement in packages.items() if importlib.util.find_spec(module) is None]
+    if not missing:
+        return
+    print('Installing optional Beat This timing components...', flush=True)
+    command = [sys.executable, '-m', 'pip', 'install', '--no-deps', '--disable-pip-version-check',
+               '--timeout', '10', '--retries', '0', *missing]
+    try:
+        subprocess.run(command, check=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f'Beat This setup could not finish. Backup timing is available: {error}', file=sys.stderr, flush=True)
+
+
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--profile',choices=('basic','composer-v2'),default='composer-v2')
     parser.add_argument('--install',action='store_true')
     parser.add_argument('--require-cuda',action='store_true')
     parser.add_argument('--auto-device',action='store_true',help='Use detected NVIDIA hardware unless CPU was explicitly selected')
+    parser.add_argument('--prepare-timing',action='store_true',help='Install missing optional beat detector components')
     args=parser.parse_args(argv)
+    if args.prepare_timing:
+        prepare_timing_packages()
+        return 0
     from .gpu_setup import detect_nvidia,device_hidden,select_wheels,gpu_install_command
     hardware=detect_nvidia() if args.auto_device or args.require_cuda else None
     required=args.require_cuda or bool(args.auto_device and hardware and not device_hidden())

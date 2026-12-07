@@ -7,9 +7,9 @@ const V2_JOINT_DEVELOPMENT_FIELDS = [
 ];
 const V2_PREFIX_FIELDS = ['generated_prefix_mode', 'generated_prefix_bank'];
 const V2_INHERITED_LEARNING_FIELDS = [...V2_MUSICAL_CONTEXT_FIELDS, ...V2_JOINT_DEVELOPMENT_FIELDS,
-  ...V2_PREFIX_FIELDS, 'timing_recovery', 'lr_decay_end_step', 'intent_policy'];
+  ...V2_PREFIX_FIELDS, 'timing_recovery', 'slide_route_learning', 'lr_decay_end_step', 'intent_policy', 'training_window_events'];
 COMPOSER_V2_FIELDS.push(...V2_MUSICAL_CONTEXT_FIELDS, ...V2_JOINT_DEVELOPMENT_FIELDS, 'lr_decay_end_step', 'intent_policy', ...V2_PREFIX_FIELDS);
-COMPOSER_V2_FIELDS.push('hand_label_workers');
+COMPOSER_V2_FIELDS.push('slide_route_learning', 'hand_label_workers', 'training_window_events');
 const handPolicyNames = {contact_plan_v1:'动作预判（原版）',contact_memory_readout_v2:'预判＋手顺读出',contact_memory_v2:'预判＋手顺读出与反馈'};
 function v2FieldId(key,prefix="v2Train") { return prefix+key.split("_").map(v=>v[0].toUpperCase()+v.slice(1)).join(""); }
 function v2NumericValue(raw, label, {min=-Infinity, max=Infinity, integer=false,exclusiveMin=false}={}) {
@@ -27,12 +27,12 @@ function validateV2NumericInputs(scope) {
   }
 }
 function composerV2TrainingPayload(options={}) {
-  const payload={model_family:"chart_composer_v2", ...trainingSourcePaths(options),
+  const payload={model_family:currentModelFamily(), ...trainingSourcePaths(options),
     manifests:selectedTrainingManifests(),mode:currentTrainingMode(),
     quality_enabled:checkedOrDefault('#v2TrainQualityEnabled',true),
     init_checkpoint:valueOrDefault("#trainingCheckpointPath","").trim()||null,
-    checkpoint_dir:valueOrDefault("#checkpointDir","checkpoints/chart_composer_v2").trim()};
-  const strings=new Set(["activation_checkpointing","music_context","lr_schedule","precision","cache_dir","audio_backend","mert_model","validation_manifest","prepare_device","device","validation_source","timing_recovery","onset_readout","rhythm_structure","intensity_curve","reviewed_reference_policy","auto_quality_policy","difficulty_source","open_mdp_dir","chartgate_dir","batch_layout","local_audio_block_beats","attention_projection_packing","decoder_flash_attention"]);
+    checkpoint_dir:valueOrDefault("#checkpointDir","checkpoints/"+currentModelFamily()).trim()};
+  const strings=new Set(["slide_route_learning","activation_checkpointing","music_context","lr_schedule","precision","cache_dir","audio_backend","mert_model","validation_manifest","prepare_device","device","validation_source","timing_recovery","onset_readout","rhythm_structure","intensity_curve","reviewed_reference_policy","auto_quality_policy","difficulty_source","open_mdp_dir","chartgate_dir","batch_layout","local_audio_block_beats","attention_projection_packing","decoder_flash_attention"]);
   strings.add("musical_context");
   for(const key of ["musical_relation_policy", "future_configuration_policy", "spatial_policy", "finetune_scope", "intent_policy"])strings.add(key);
   strings.add("hand_plan_policy");
@@ -42,6 +42,7 @@ function composerV2TrainingPayload(options={}) {
     const raw=valueOrDefault("#"+v2FieldId(key),"").trim();
     if(raw && key==='intent_policy' && element('#v2TrainIntentPolicy')?.disabled)continue;
     if(raw && key==='hand_plan_policy' && element('#v2TrainHandPlanPolicy')?.disabled)continue;
+    if(key==='training_window_events' && element('#v2TrainTrainingWindowEvents')?.disabled)continue;
     if(key.startsWith('hand_label_') && element('#v2HandLimitField')?.hidden)continue;
     if(raw!=="")payload[key]=strings.has(key)?raw:Number(raw);
   }
@@ -54,6 +55,10 @@ function composerV2TrainingPayload(options={}) {
   if(payload.mode==='finetune' && payload.future_configuration_weight===0.05
       && element('#v2TrainFutureConfigurationWeight')?.dataset.touched!=='1')
     delete payload.future_configuration_weight;
+  if (payload.model_family === "levare_v1") {
+    const preferences = valueOrDefault("#levarePreferencesPath", "").trim();
+    if (preferences) payload.levare_preferences = preferences;
+  }
   if(payload.mode!=='finetune')delete payload.finetune_scope;
   if(payload.lr_schedule==='constant')delete payload.lr_decay_end_step;
   if(payload.mode!=='finetune') {
@@ -123,7 +128,7 @@ function composerV2GenerationPayload(options={}) {
   for(const [key,state] of Object.entries(v2ConditionState))if(state.override)
     condition[key]=v2NumericValue(state.value,key,{min:0,max:1});
   if(Object.keys(condition).length && !v2ConditionCapability().enabled)throw new Error("当前 checkpoint 未训练 Radar / Style 条件；请先检查支持 radar_style_v1 的 checkpoint。");
-  const payload={model_family:"chart_composer_v2",checkpoint:valueOrDefault("#checkpointPath","").trim(),
+  const payload={model_family:currentGenerationFamily(),checkpoint:valueOrDefault("#checkpointPath","").trim(),
     audio:valueOrDefault("#audioPath","").trim(),output:valueOrDefault("#outputPath","").trim()||null,
     title,artist,designer,difficulty,
     bpm:reference || valueOrDefault("#bpm","").trim()===""?null:number('#bpm',120,'BPM',{min:.001}),
@@ -133,8 +138,6 @@ function composerV2GenerationPayload(options={}) {
     count,parallel:count>1?number('#v2GenerateParallel',1,'同时生成数',{min:1,max:32,integer:true}):1,
     window_retries:number('#v2GenerateWindowRetries',16,'每事件提议重试次数',{min:1,max:128,integer:true}),
     phrase_search:element('#v2GeneratePhraseSearch')?.disabled?'event':valueOrDefault('#v2GeneratePhraseSearch','auto'),
-    phrase_beats:number('#v2GeneratePhraseBeats',4,'提前试写长度',{min:1,max:16}),
-    phrase_commit_beats:number('#v2GeneratePhraseCommitBeats',2,'每次保留长度',{min:0,exclusiveMin:true,max:16}),
     candidates:number('#v2GenerateCandidates',2,'每次比较几种写法',{min:1,integer:true}),device:valueOrDefault("#v2GenerateDevice","auto"),
     audio_device:valueOrDefault("#v2GenerateAudioDevice","auto"),inference_backend:valueOrDefault("#v2GenerateInferenceBackend","auto"),
     rollback_windows:number('#v2GenerateRollbackWindows',2,'冲突恢复次数',{min:0,max:8,integer:true}),
@@ -142,14 +145,22 @@ function composerV2GenerationPayload(options={}) {
     forward_feasibility:element('#v2GenerateForwardFeasibility')?.disabled?'off':valueOrDefault('#v2GenerateForwardFeasibility','balanced_v1'),
     touch_reachability_policy:valueOrDefault('#v2GenerateTouchReachabilityPolicy','palm_span_v1'),
     intercept_slide_head_tap:!!element('#v2GenerateInterceptSlideHeadTap')?.checked,
-    self_refine:element('#v2GenerateSelfRefine')?.disabled?'off':valueOrDefault('#v2GenerateSelfRefine','off'),
     tempo_detection:reference ? 'auto' : valueOrDefault('#v2GenerateTempoDetection','auto_local'),
     intercept_tap_on_slide:!!element('#v2GenerateInterceptTapOnSlide')?.checked,
     record_candidate_probabilities:!!element('#v2GenerateRecordCandidateProbabilities')?.checked,
+    reuse_candidate_phrase:!!element('#v2GenerateReuseCandidatePhrase')?.checked && !element('#v2GenerateReuseCandidatePhrase')?.disabled,
     cpu_threads:number('#v2GenerateCpuThreads',0,'CPU 计算线程',{min:0,integer:true}),
     cache_dir:valueOrDefault("#v2GenerateCacheDir","cache/chart_composer_v2"),max_events:number('#v2GenerateMaxEvents',0,'最大事件数',{min:0,integer:true}),
     condition,tempo_map:tempoMap,meter_map:valueOrDefault("#formGenerationMeterMap","").trim()?parseMeterMap("#formGenerationMeterMap"):null};
-  if(payload.phrase_commit_beats>payload.phrase_beats)throw new Error("每次保留长度不能超过提前试写长度。");
+  if (payload.model_family === "levare_v1") {
+    payload.levare_review = checkedOrDefault("#v2GenerateLevareReview", true);
+  } else {
+    payload.self_refine = element("#v2GenerateSelfRefine")?.disabled
+      ? "off" : valueOrDefault("#v2GenerateSelfRefine", "off");
+    payload.phrase_beats=number('#v2GeneratePhraseBeats',4,'提前试写长度',{min:1,max:16});
+    payload.phrase_commit_beats=number('#v2GeneratePhraseCommitBeats',2,'每次保留长度',{min:0,exclusiveMin:true,max:16});
+    if(payload.phrase_commit_beats>payload.phrase_beats)throw new Error("每次保留长度不能超过提前试写长度。");
+  }
   if (element('#v2GenerateForwardFeasibility')?.disabled) delete payload.forward_feasibility;
   const configurationRecovery=element('#v2GenerateConfigurationRecovery');
   if(configurationRecovery && !configurationRecovery.disabled)payload.configuration_recovery=configurationRecovery.checked;
@@ -184,7 +195,16 @@ function composerV2GenerationPayload(options={}) {
   }
   const legacyWindow=element('#v2GeneratePhraseSearch')?.disabled;
   const intent=element('#v2GenerateIntentMode');
-  if(intent && !intent.disabled && intent.value==='off')payload.intent_mode='off';
+  if(intent && !intent.disabled && intent.value!=='auto')payload.intent_mode=intent.value;
+  if(currentGenerationFamily()==='levare_v1' && payload.intent_mode!=='off') {
+    for (const [key, selector, label, limits] of [
+      ['intent_temperature', '#v2GenerateIntentTemperature', '编排温度', {min:0,max:2}],
+      ['intent_top_p', '#v2GenerateIntentTopP', '编排 Top-p', {min:0,max:1,exclusiveMin:true}],
+    ]) {
+      const control=element(selector);
+      if(control && !control.disabled && control.value.trim())payload[key]=v2NumericValue(control.value,label,limits);
+    }
+  }
   const ranking=valueOrDefault('#v2GeneratePhraseRankPolicy','auto');
   if(legacyWindow || ranking!=='auto')payload.phrase_rank_policy=legacyWindow?'comfort_v1':ranking;
   if(payload.phrase_search==='auto')delete payload.phrase_search;
@@ -201,7 +221,7 @@ function composerV2EvaluationPayload() {
   const integer=(selector,fallback,label,min=0)=>v2NumericValue(valueOrDefault(selector,fallback),label,{min,integer:true});
   const windowSampling=valueOrDefault('#v2EvalWindowSampling','spread');
   if(!['spread','prefix'].includes(windowSampling))throw new Error('请选择有效的抽查位置。');
-  return {model_family:'chart_composer_v2',checkpoint,manifest:valueOrDefault('#v2EvalManifest','').trim()||null,
+  return {model_family:currentGenerationFamily(),checkpoint,manifest:valueOrDefault('#v2EvalManifest','').trim()||null,
     cache_dir:valueOrDefault('#v2GenerateCacheDir','cache/chart_composer_v2').trim(),
     limit_charts:integer('#v2EvalLimitCharts',2,'评估谱面数'),
     max_batches:integer('#v2EvalMaxBatches',8,'抽查片段数'),
@@ -259,7 +279,7 @@ async function startV2AutoQualityAudit(overrideOptions={}) {
       if(node && String(node.value??'').trim()!=='')extraPayload[key]=String(node.value).trim();
     }
     if(element('#v2TrainDifficultySlot4')?.checked===true)extraPayload.min_difficulty_index=4;
-    const payload={model_family:'chart_composer_v2',...source.payload,limit_charts:limit,
+    const payload={model_family:currentModelFamily(),...source.payload,limit_charts:limit,
       tap_on_slide_mode:valueOrDefault('#v2AutoQualityTailMode','mask_hard'),
       ...extraPayload, highlight_good_mode:element('#v2AutoQualityHighlightMode')?.value || 'off',
       experimental_hand_flow_quantile:handFlowQuantile};
@@ -294,7 +314,7 @@ async function startV2QualityEvaluation(kind='evaluate') {
   if(audit && !input)throw new Error('请填写谱面旁的 .candidate_audit.jsonl 路径。');
   const batch=valueOrDefault('#v2EvalBatchManifest','').trim();
   if(stability && !batch)throw new Error('请填写批量生成清单路径。');
-  const payload=stability?{model_family:'chart_composer_v2',evaluation_mode:'stability',batch_manifest:batch}:audit?{input}:composerV2EvaluationPayload();
+  let payload=stability?{model_family:currentGenerationFamily(),evaluation_mode:'stability',batch_manifest:batch}:audit?{input}:composerV2EvaluationPayload();
   if(button)button.disabled=true;
   const status=element('#v2EvaluationStatus');
   try {
@@ -303,6 +323,10 @@ async function startV2QualityEvaluation(kind='evaluate') {
       throw new Error('请重启更新后的 WebUI，再运行写法或整谱评价检查。');
     if(backend.training_capabilities?.composer_v2_quality_evaluation!==true)
       throw new Error('采音与选优评估需要更新后的后台；请在当前任务结束后重启 WebUI。');
+    if (!audit && !stability) {
+      await ensureComposerV2GenerationCheckpoint();
+      payload = composerV2EvaluationPayload();
+    }
     saveSettings();
     const data=await api('/api/composer_v2/'+(stability?'evaluate':kind),payload);
     if(status)status.textContent='已提交评估；进度、日志和输出报告显示在当前任务区。';
@@ -333,26 +357,30 @@ function v2EvaluationSummary(task) {
 }
 function composerV2CompletionMessage(task) {
   const batch=task.result?.composer_v2_batch;
+  const label = composerFamilyLabel(task.result?.model_family);
+  const fallbackMessage = "Beat This 不可用，本次使用备用节拍检测。首拍如有偏移，可从参考谱导入时间轴。";
   if(batch && Array.isArray(batch.charts)) {
     const conflicts=batch.charts.filter(x=>x.status==='completed').reduce((sum,x)=>sum+Number(x.accepted_with_conflicts_count||0),0);
     const gapRetries=batch.charts.reduce((sum,x)=>sum+Number(x.music_gap_retries||0),0);
-    return `Composer v2 批量生成结束：成功 ${batch.completed}/${batch.count} 张${batch.failed?`，失败 ${batch.failed} 张（详见批量报告）`:''}${conflicts?`，共放行 ${conflicts} 个冲突事件`:''}${gapRetries?`，长空白重采 ${gapRetries} 次`:''}。顶部预览可逐张切换，输出位于各自的 seed 目录；仍需试听与游玩检查。`;
+    const fallback = batch.timing_backend === 'librosa_flux_dynamic_bpm_v2' ? fallbackMessage : '';
+    return `${label} 批量生成结束：成功 ${batch.completed}/${batch.count} 张${batch.failed?`，失败 ${batch.failed} 张（详见批量报告）`:''}${conflicts?`，共放行 ${conflicts} 个冲突事件`:''}${gapRetries?`，长空白重采 ${gapRetries} 次`:''}。${fallback}顶部预览可逐张切换，输出位于各自的 seed 目录；仍需试听与游玩检查。`;
   }
   const report=task.result?.composer_v2_report||{},timing=report.timing;
+  const fallback = timing?.backend?.name === 'librosa_flux_dynamic_bpm_v2' ? fallbackMessage : '';
   const count=Number(report.accepted_with_conflicts_count||0);
   const references=report.rhythm_structure;
   const referenceNote=references && Number.isFinite(Number(references.context_refreshes))
     ?`，对齐参考 ${references.refreshes_with_reference}/${references.context_refreshes} 次${references.mean_reference_score!=null?`（平均可信度 ${Number(references.mean_reference_score).toFixed(2)}）`:''}`:'';
   const gapNote=report.music_gap_recovery?`，长空白重采 ${report.music_gap_recovery.count} 次`:'';
-  const base=(count>0?`Composer v2 生成完成（放行 ${count} 个冲突事件）`:"Composer v2 生成完成")+referenceNote+gapNote;
+  const base=(count>0?`${label} 生成完成（放行 ${count} 个冲突事件）`:`${label} 生成完成`)+referenceNote+gapNote;
   if(timing?.automatic_tempo_map_applied) {
     const map=timing.effective_tempo_map||[];
     const source=timing.tempo_source==='audio_local_ratio'?'，局部检测':'';
-    return `${base}；已应用自动变速表（${map.length}段${source}）：${map.map(x=>`${Number(x.bpm).toFixed(3)} BPM @ ${x.beat}拍`).join(' → ')}。请试听核对变速边界与半速／倍速；详情见生成报告。`;
+    return `${base}；已应用自动变速表（${map.length}段${source}）：${map.map(x=>`${Number(x.bpm).toFixed(3)} BPM @ ${x.beat}拍`).join(' → ')}。${fallback}请试听核对变速边界与半速／倍速；详情见生成报告。`;
   }
   if(!timing||!Number.isFinite(timing.effective_bpm)||!Number.isFinite(timing.effective_first))return base+"；查看谱面与 .composer_v2.json，仍需试听与游玩检查。";
   const source=timing.tempo_source==="manual_tempo_map"?"变速表":timing.bpm_auto?"自动识别":"手动";
-  const warning=timing.variable_tempo_suspected?"检测到局部变速，当前仍采用单一 BPM；请核对并填写手动 tempo map。":Array.isArray(timing.warnings)&&timing.warnings.length?"检测一致性偏低，请查看日志中的时钟警告。":"";
+  const warning=fallback || (timing.variable_tempo_suspected?"检测到局部变速，当前仍采用单一 BPM；请核对并填写手动 tempo map。":Array.isArray(timing.warnings)&&timing.warnings.length?"检测一致性偏低，请查看日志中的时钟警告。":"");
   return `${base}；BPM ${timing.effective_bpm.toFixed(4)}（${source}），起始偏移 ${timing.effective_first.toFixed(5)} 秒（${timing.first_auto?"自动相位":"手动"}）。${warning}${timing.bpm_auto?"请复核半速／倍速计数；":""}仍需试听与游玩检查。`;
 }
 function requireV2ExhaustionSupport(status,payload) {
@@ -362,6 +390,9 @@ function requireV2ExhaustionSupport(status,payload) {
 function requireV2SplitSamplingSupport(status,payload) {
   if(payload.intent_mode==='off' && !status.training_capabilities?.composer_v2_phrase_intent)
     throw new Error('关闭编排构思的对照选项需要新版 WebUI 后台。');
+  if((payload.intent_mode==='learned' || payload.intent_temperature!=null || payload.intent_top_p!=null)
+      && !status.training_capabilities?.levare_phrase_codes)
+    throw new Error('加用新构思或调整编排温度、Top-p 需要新版 WebUI 后台。');
   if(payload.eos_suppression && !status.training_capabilities?.composer_v2_eos_suppression)
     throw new Error('请重启更新后的 WebUI，再启用提前结束抑制。');
   if(payload.recover_music_gaps && !status.training_capabilities?.composer_v2_music_gap_recovery)
@@ -491,6 +522,7 @@ async function initializeV2Chartgate() {
   status.textContent='正在准备 Chart;Gate…';
   try {
     const payload={
+      model_family:currentModelFamily(),
       cache_dir:valueOrDefault('#v2TrainCacheDir','').trim(),
       chartgate_dir:valueOrDefault('#v2TrainChartgateDir','').trim()
     };
@@ -511,6 +543,8 @@ function applyComposerV2Inspection(data, {preserveEditableBatch=false}={}) {
   if(!data?.valid)return;
   const saved={...(data.args||{}),...(data.model_config||{})};
   saved.batch_layout ??= 'auto';
+  saved.training_window_events = saved.sequence_policy === 'continuous_events_v1'
+    ? data.training_contract?.training_window_events ?? saved.refresh_events ?? 16 : '';
   saved.onset_readout=data.model_config?.onset_readout_policy||'off';
   saved.rhythm_structure=data.model_config?.structure_policy||'off';
   saved.intensity_curve=data.model_config?.intensity_policy||'off';
@@ -526,6 +560,7 @@ function applyComposerV2Inspection(data, {preserveEditableBatch=false}={}) {
   saved.hand_label_limit = data.training_contract?.hand_labels?.train?.limit ?? '';
   saved.intent_policy = data.model_config?.intent_policy ?? 'off';
   saved.finetune_scope = data.training_contract?.finetune_scope ?? 'all';
+  saved.slide_route_learning = data.training_contract?.slide_route_learning ?? 'off';
   saved.timing_recovery = data.training_contract?.timing_recovery ?? 'off';
   saved.lr_decay_end_step = data.training_contract?.lr_decay_end_step ?? 0;
   saved.generated_prefix_mode = data.training_contract?.generated_prefix_experiment?.mode ?? 'off';
@@ -1143,7 +1178,7 @@ function composerV2TrainingView(task) {
         ? `已启用 · 乐句强化上限 ${show(n(runtime,'musical_relation_fraction')*100,1)}%`
         : runtime.musical_relation_policy==='off' ? '关闭' : '未记录'],
       ['盘面走势学习',({disk_geometry_v1:'Slide 轨迹与前文走势',slide_geometry_v1:'仅 Slide 轨迹'})[runtime.spatial_policy ?? config.spatial_policy] || '关闭'],
-      ['编排构思学习',(runtime.intent_policy ?? config.intent_policy ?? settings.intent_policy)==='phrase_intent_v1'?'已启用（实验）':'关闭'],
+      ['编排构思学习',task.result?.model_family==='levare_v1'?'已集成':(runtime.intent_policy ?? config.intent_policy ?? settings.intent_policy)==='phrase_intent_v1'?'已启用（实验）':'关闭'],
       ['下一组动作预判',handPolicyNames[runtime.hand_plan_policy ?? config.hand_plan_policy ?? settings.hand_plan_policy] || '关闭'],
       ['局部写法学习',runtime.future_configuration_policy==='audio_writing_v4'
         ? `乐句衔接与留白 · 学习权重 ${show(n(runtime,'future_configuration_weight'))}`
@@ -1156,21 +1191,61 @@ function composerV2TrainingView(task) {
         : runtime.future_configuration_policy==='ordered_future_v1'
         ? `旧版配置预判 · 学习权重 ${show(n(runtime,'future_configuration_weight'))}`
         : runtime.future_configuration_policy==='off' ? '关闭' : '未记录'],
-      ['微调范围',({all:'全部参数',music_reading:'音乐读取连接',intent_only:'仅编排构思'})[runtime.finetune_scope ?? settings.finetune_scope]||'未记录'],
+      ['微调范围',({all:'全部参数',music_reading:'音乐读取连接',intent_only:'仅编排构思',levare_selection:'仅分段构思选择',levare_phrase_writer:'新构思 · 学整段写法',levare_phrase_selector:'新构思 · 听歌选写法'})[runtime.finetune_scope ?? settings.finetune_scope]||'未记录'],
       ['音频特征',runtime.audio_backend||'未记录']]],
     ['吞吐与计时（本次运行累计）',[
       ['token / 秒',show(n(metrics,'tokens_per_sec'),1)],['片段 / 秒',show(n(metrics,'samples_per_sec'),1)],
       ['已运行 / 秒',show(n(metrics,'elapsed_sec'),1)],['等待数据 / 秒',show(n(metrics,'data_sec'),1)],
-      ['主机提交与边界等待 / 秒',show(n(metrics,'compute_sec'),1)],
+      ['训练计算与等待（累计秒）',show(n(metrics,'compute_sec'),1)],
       ['音频特征映射打开次数',show(n(metrics?.audio_banks,'bank_opens'),0)],
       ['保留音频映射（份 / GiB）',n(metrics?.audio_banks,'mapped_bytes')===null?'未记录':`${metrics.audio_banks.open_banks} / ${(metrics.audio_banks.mapped_bytes/1024**3).toFixed(2)}`],
       ['峰值张量显存 / GiB',n(metrics,'gpu_peak_bytes')===null?'未记录':(metrics.gpu_peak_bytes/1024**3).toFixed(2)]]]];
-  if(config.intensity_policy==='rate_curve_v1' || metrics?.curve_loss!=null || complete?.validation_curve_loss!=null) {
+  if (runtime.family === "levare_v1" || config.family === "levare_v1" || settings.model_family === "levare_v1") {
+    const peak = metrics?.levare_peak_batch;
+    if (metrics?.gpu_reserved_bytes != null) {
+      const rows = cards[cards.length - 1][1];
+      rows.push(['采样时张量 / PyTorch 预留（GiB）',
+        [metrics.gpu_allocated_bytes, metrics.gpu_reserved_bytes].map(v => (v / 1024 ** 3).toFixed(2)).join(' / ')]);
+      if (peak) rows.push(['出现张量峰值的批次',
+        `第 ${peak.epoch} 轮，第 ${peak.batch} 批 · ${peak.tokens} token · ${peak.edit ? '含补写练习' : peak.writer_pairs ? '含构思对照' : '常规写谱'}${peak.preference_pairs ? ' · 含真人 A/B' : ''}${peak.gru_capture ? ' · 录制 GPU 指令' : ''}`]);
+    }
+  }
+  const recent = metrics?.recent_training_timing;
+  if (recent?.batches > 0) {
+    cards.push([`最近 ${recent.batches} 批训练`, [
+      ['平均秒 / 批',show(n(recent,'wall_sec_per_batch'),3)], ['片段 / 秒',show(n(recent,'samples_per_sec'),2)],
+      ['等数据（秒 / 批）',show(n(recent,'data_wait_sec_per_batch'),3)],
+      ['前向与损失（毫秒 / 批）',show(n(recent,'forward_ms_per_batch'),1)],
+      ['反向传播（毫秒 / 批）',show(n(recent,'backward_ms_per_batch'),1)],
+      ['优化器（毫秒 / 次更新尝试）',show(n(recent,'optimizer_ms_per_attempt'),1)],
+      ['平均输入长度（含填充 token / 片段）',show(n(recent,'padded_tokens_per_sample'),0)],
+      ['局部音乐块 / 批',show(n(recent,'audio_tiles_per_batch'),1)],
+      ['补写批 / 构思对照批',`${recent.edit_batches} / ${recent.writer_pair_batches}`],
+      ['省去重复注意力计算的批数',show(n(recent,'single_replay_batches'),0)],
+      ['低显存下重算局部音乐的批数',show(n(recent,'local_replay_batches'),0)]]]);
+  } else if (n(metrics,'data_sec') !== null && n(metrics,'compute_sec') !== null) {
+    // Older trainers have cumulative wall counters. Two reports from the same
+    // epoch and resume cursor give a real interval, even during a running job.
+    const before = timingSamples.slice().reverse().find(row => row.epoch === metrics.epoch
+      && row.epoch_start_batch === metrics.epoch_start_batch && row.batch < metrics.batch
+      && n(row,'data_sec') !== null && n(row,'compute_sec') !== null);
+    if (before) {
+      const batches = metrics.batch - before.batch;
+      const wait = (metrics.data_sec - before.data_sec) / batches;
+      const compute = (metrics.compute_sec - before.compute_sec) / batches;
+      if (wait >= 0 && compute >= 0) cards.push([`近两次日志（${batches} 批）`, [
+        ['训练循环（秒 / 批）', show(wait + compute,3)], ['等数据（秒 / 批）',show(wait,3)],
+        ['计算与等待（秒 / 批）',show(compute,3)]]]);
+    }
+  }
+  if(['rate_curve_v1','rate_curve_enhanced_v1'].includes(config.intensity_policy) || metrics?.curve_loss!=null || complete?.validation_curve_loss!=null) {
     const errors=complete?.validation_curve_mae||[];
+    const extremes=complete?.validation_curve_extremes||metrics?.validation_curve_extremes;
     cards.push(['疏密曲线学习',[
       ['曲线训练 loss',show(n(metrics,'curve_loss'))],['反向传播总目标',show(n(metrics,'objective_loss'))],
       ['曲线验证 loss',show(n(complete,'validation_curve_loss'))],
-      ['出音频率平均误差（次/秒）',show(errors[0])],['同拍额外物量平均误差（个/秒）',show(errors[1])]]]);
+      ['出音频率平均误差（次/秒）',show(errors[0])],['同拍额外物量平均误差（个/秒）',show(errors[1])],
+      ...(extremes ? [['密段平均误差（组/秒）',show(extremes[0])],['零落音段预测（组/秒）',show(extremes[1])]] : [])]]);
   }
   if(['ordered_future_v1','audio_writing_v2','audio_writing_v3','audio_grid_v4','audio_writing_v4'].includes(runtime.future_configuration_policy ?? config.future_configuration_policy)) {
     const rows=[
@@ -1252,7 +1327,8 @@ function composerV2TrainingView(task) {
   }
   return {status,progress:amount,knownTarget:target>0,indeterminate:preparing,cards,history,validationHistory,
     slideSteps:[...slideSteps].sort((a,b)=>a[0]-b[0]).slice(-40),spatialChecks:spatialChecks.slice(-8),
-    note:'累计训练 loss 可能掩盖近期退步，请同时查看固定片段验证与非相位时序 loss。当前版本在定期保存检查点时也会验证；预算为0时检查完整开发集，正数使用固定抽查片段。'};
+    note:'累计训练 loss 可能掩盖近期退步，请同时查看固定片段验证与非相位时序 loss。当前版本在定期保存检查点时也会验证；预算为0时检查完整开发集，正数使用固定抽查片段。'
+      + (recent?.batches ? ' 最近批次的前向、反向和优化器耗时均包含对应 CUDA 流上的等待。' : '')};
 }
 
 function renderComposerV2TrainingMetrics(task,panel,source,groups) {
@@ -1782,7 +1858,7 @@ function v2ConditionCapability() {
     keys:checked?(data.condition_contract?.supported_keys||[]):[...radarKeys,...styleKeys].map(x=>x[0])};
 }
 function updateV2ConditionControls() {
-  const active=currentGenerationFamily()==='chart_composer_v2', caps=v2ConditionCapability();
+  const active=usesComposerV2Controls(currentGenerationFamily()), caps=v2ConditionCapability();
   if(active!==v2ConditionActive) {
     for(const [key] of [...radarKeys,...styleKeys]) {
       if(active)otherFamilyConditionValues[key]=element('#'+key)?.value;
@@ -1883,8 +1959,10 @@ let restoredSettingNotice = "";
 // and every training control are deliberately absent: resetting the generation
 // panel must never endanger a training configuration the user settled on.
 const GENERATION_PARAM_FIELDS = [
-  "v2GenerateConfigurationRecovery", "v2RadarStyleGuidance", "v2GenerateEosSuppression", "v2GenerateRecoverMusicGaps", "v2GenerateIntentMode",
+  "v2GenerateLevareReview", "v2GenerateConfigurationRecovery", "v2RadarStyleGuidance", "v2GenerateEosSuppression", "v2GenerateRecoverMusicGaps", "v2GenerateIntentMode",
+  "v2GenerateIntentTemperature", "v2GenerateIntentTopP",
   "v2EvalManifest", "v2EvalLimitCharts", "v2EvalMaxBatches", "v2EvalTimingRollouts", "v2EvalCpuThreads", "v2EvalWindowSampling", "v2EvalCheckTrainingOverlap", "v2EvalWritingProbe", "v2EvalBatchManifest", "v2AuditInput",
+  "v2GenerateReuseCandidatePhrase",
   "v2GenerateRecordCandidateProbabilities", "v2GenerateTemperature", "v2GenerateTopP", "v2GenerateActionTemperature", "v2GenerateActionTopP", "v2GenerateOnsetStrength", "v2GenerateReferenceStrength", "v2GenerateRecentConfigurationStrength", "v2GenerateInterceptTapOnSlide", "v2GenerateTapOnSlideThresholdMs", "v2GenerateInterceptSlideHeadTap", "v2GenerateForwardFeasibility", "v2GenerateForwardTapOnSlideMs", "v2GenerateTouchReachabilityPolicy", "v2GenerateTouchCoholdRadius", "v2GenerateSelfRefine", "v2GenerateCandidates", "v2GenerateCount", "v2GenerateParallel", "v2GenerateWindowRetries", "v2GenerateDevice", "v2GenerateMaxEvents", "v2GenerateRollbackWindows", "v2GenerateExhaustionPolicy", "v2GenerateCpuThreads", "v2GenerateAutoFirst", "v2GenerateTempoDetection", "v2GeneratePhraseSearch", "v2GeneratePhraseBeats", "v2GeneratePhraseCommitBeats", "v2GeneratePhraseRankPolicy", "v2GenerateTempoOctavePolicy", "v2GenerateDownbeatAlignment",
   "tempoMode", "division",                                  // 节拍与时间轴
   "level", "conditionPreferenceStrength",                   // 等级基准与叠加偏好
@@ -2089,7 +2167,7 @@ function saveIntensityCurveState() {
 function settingsFields() {
   return Array.from(document.querySelectorAll("input[id], select[id], textarea[id]"))
     .filter((element) => element.type !== "file" && element.id !== "datasetSelect"
-      && !["taskSelector", "trainingRunRecipe", "trainingBatchRecipe", "composerResetLearningRate", "generationPreviewChart"].includes(element.id)
+      && !["taskSelector", "batchModelFamily", "trainingRunRecipe", "trainingBatchRecipe", "composerResetLearningRate", "generationPreviewChart"].includes(element.id)
       && !element.id.endsWith("ParameterSearch")
       && !element.id.startsWith("intensitySection"));
 }
@@ -2685,6 +2763,14 @@ function currentTrainingMode() {
   return valueOrDefault("#trainingMode", "fresh");
 }
 
+function usesComposerV2Controls(family) {
+  return family === "chart_composer_v2" || family === "levare_v1";
+}
+
+function composerFamilyLabel(family) {
+  return family === "levare_v1" ? "Levare v1" : "Composer v2";
+}
+
 function currentModelFamily() {
   return valueOrDefault("#modelFamily", "chart_composer_v2");
 }
@@ -2698,16 +2784,17 @@ function updateTrainingModelChoices() {
     if (!otherFamilies) family.append(options.content.cloneNode(true));
   } else if (otherFamilies) {
     const previousFamily = family.value;
-    family.value = "chart_composer_v2";
+    if (!usesComposerV2Controls(previousFamily)) family.value = "chart_composer_v2";
     otherFamilies.remove();
     if (family.value !== previousFamily) family.dispatchEvent(new Event("change", { bubbles: true }));
   }
 }
 
 function currentGenerationFamily() {
-  const selected = currentModelFamily();
+  const selected = valueOrDefault("#generationModelFamily", "");
+  if (selected) return selected;
   const inspected = generationInspection.data?.model_family;
-  return inspected && generationInspection.path === valueOrDefault("#checkpointPath", "").trim() ? inspected : selected;
+  return inspected && generationInspection.path === valueOrDefault("#checkpointPath", "").trim() ? inspected : currentModelFamily();
 }
 
 function updateGenerationCapabilityControls() {
@@ -2756,11 +2843,14 @@ function updateGenerationCapabilityControls() {
 }
 
 function updateV2BatchControls() {
+  const reuse=element('#v2GenerateReuseCandidatePhrase');
+  const search=element('#v2GeneratePhraseSearch');
+  if(reuse)reuse.disabled=!!search?.disabled || search?.value==='event' || Number(valueOrDefault('#v2GenerateCandidates',2))<=1;
   const rankSelect=element('#v2GeneratePhraseRankPolicy');
   if(rankSelect) {
     const searchDisabled=element('#v2GeneratePhraseSearch')?.disabled;
     const candidateCount=Number(valueOrDefault('#v2GenerateCandidates',2));
-    const refines=valueOrDefault('#v2GenerateSelfRefine','off')!=='off';
+    const refines=!element('#v2GenerateSelfRefine')?.disabled && valueOrDefault('#v2GenerateSelfRefine','off')!=='off';
     const recovery=!!element('#v2GenerateConfigurationRecovery')?.checked;
     rankSelect.disabled=Boolean(searchDisabled || (candidateCount<=1 && !refines && !recovery));
   }
@@ -2776,6 +2866,7 @@ function updateV2BatchControls() {
 function familyFieldVisible(declared, current) {
   return String(declared).split(/\s+/).filter(Boolean).some((name) => (
     name === current || (name === "event_v1" && current === "event_ctx_v1")
+    || (name === "chart_composer_v2" && current === "levare_v1")
   ));
 }
 
@@ -2840,7 +2931,7 @@ function formatV2ChartLevel(level) {
 function syncV2ChartLevel() {
   const chartLevelNode = element("#chartLevel");
   if (!chartLevelNode) return;
-  const v2Generation = currentGenerationFamily() === "chart_composer_v2";
+  const v2Generation = usesComposerV2Controls(currentGenerationFamily());
   const helpNode = element("#chartLevelHelp") || chartLevelNode.closest("label")?.querySelector("small");
   if (v2Generation) {
     if (chartLevelNode.dataset.legacyChartLevel === undefined) {
@@ -2850,7 +2941,7 @@ function syncV2ChartLevel() {
     if (levelText) chartLevelNode.value = levelText;
     chartLevelNode.disabled = true;
     if (helpNode) {
-      helpNode.textContent = "在 Composer v2 下，输出等级依 Step 02 输入的目标定数自动决定（如 13.5 → 13、13.6 → 13+）。";
+      helpNode.textContent = "输出等级由目标定数自动决定（如 13.5 → 13、13.6 → 13+）。";
     }
   } else {
     if (chartLevelNode.dataset.legacyChartLevel !== undefined) {
@@ -2956,13 +3047,20 @@ async function refreshAudioMetadataFromPath({ force = false } = {}) {
 }
 
 function updateFamilyFields() {
-  const v2Generation=currentGenerationFamily()==="chart_composer_v2";
+  const v2Generation=usesComposerV2Controls(currentGenerationFamily());
   if (typeof ComposerReferenceTempo !== "undefined") ComposerReferenceTempo.updateControls(v2Generation);
   const checked=generationInspection.path===valueOrDefault("#checkpointPath","").trim()
     && generationInspection.data?.valid;
   // Start with the newest route. Inspection can disable unsupported old
   // capabilities, but never removes their controls from the v2 workbench.
   for(const field of document.querySelectorAll('[data-v2-probability-audit]'))field.hidden=!v2Generation;
+  const levare = currentGenerationFamily() === "levare_v1";
+  const review = element("#v2GenerateLevareReview");
+  if (review) review.disabled = !levare;
+  const refinedPresetHelp = element('[data-v2-gen-preset="refined"] span');
+  if (refinedPresetHelp) refinedPresetHelp.textContent = levare
+    ? "按音乐比较 4 种写法、检查星头抢拍，写完后复核完整草稿"
+    : "按音乐比较 4 种写法，尝试重写薄弱段，检查星头抢拍";
   const splitSampling=v2Generation && (!checked || generationInspection.data?.generation_capabilities?.continuous_time);
   for (const field of document.querySelectorAll('[data-v2-action-sampling]')) {
     field.hidden=!v2Generation;
@@ -2972,18 +3070,35 @@ function updateFamilyFields() {
     field.hidden=!v2Generation;
     field.querySelector('input,select').disabled=!splitSampling;
   }
-  const intentEnabled=splitSampling && (!checked || generationInspection.data?.generation_capabilities?.phrase_intent);
+  document.querySelectorAll('[data-v2-legacy-only]').forEach(field => {
+    field.hidden = !v2Generation || levare;
+    field.querySelector('input,select').disabled = levare || !splitSampling;
+  });
+  const intentEnabled=splitSampling && (levare || !checked || generationInspection.data?.generation_capabilities?.phrase_intent);
   const intentField=element('[data-v2-phrase-intent]');
   if(intentField) {
     intentField.hidden=!v2Generation;
-    intentField.querySelector('select').disabled=!intentEnabled;
-    element('#v2GenerateIntentHelp').textContent=checked && !intentEnabled
+    const select=intentField.querySelector('select');
+    select.disabled=!intentEnabled;
+    const learned=select.querySelector('[value="learned"]');
+    learned.hidden=!levare;
+    learned.disabled=!levare || (checked && !generationInspection.data?.generation_capabilities?.levare_phrase_codes);
+    if(learned.disabled && select.value==='learned')select.value='auto';
+    element('#v2GenerateIntentHelp').textContent=levare
+      ? (learned.disabled
+        ? '当前检查点支持原有构思。完成「学整段写法」和「听歌选写法」两步微调后，就能选「加用新构思」。'
+        : '「原有构思」会按音乐挑写法。「加用新构思」还会考虑从人写谱面里学到的整段写法，挑到合适的才会用。')
+      : checked && !intentEnabled
       ? '此检查点未启用编排构思学习。'
-      : '每张谱面从音乐与目标难度选一次构思，写谱过程中沿用。';
+      : '生成时沿用检查点已有的构思能力，按音乐和目标难度选择写法。';
+  }
+  for(const field of document.querySelectorAll('[data-v2-intent-sampling]')) {
+    field.hidden=!v2Generation || !levare;
+    field.querySelector('input').disabled=!intentEnabled || !levare;
   }
   updateV2BatchControls();
   const phraseHelp=element('#v2PhraseSearchHelp');
-  if(phraseHelp)phraseHelp.textContent=checked && !splitSampling?'这个旧模型不支持比较整段写法，将使用“逐步生成”。':'默认先定节奏，再比较键位和动作；“节奏与配置一起比较”也会尝试不同的出音时间。整段试写范围都是休止时，保留模型原本的选择。增加比较会更慢。';
+  if(phraseHelp)phraseHelp.textContent=levare?'Levare 根据音乐和当前写法决定试写与保留范围。生成后可复核完整草稿。候选数越多，计算时间越长。':checked && !splitSampling?'这个旧模型不支持比较整段写法，将使用“逐步生成”。':'默认先定节奏，再比较键位和动作；“节奏与配置一起比较”也会尝试不同的出音时间。整段试写范围都是休止时，保留模型原本的选择。增加比较会更慢。';
   const onsetSupported=v2Generation && (!checked || generationInspection.data?.generation_capabilities?.onset_readout);
   for (const field of document.querySelectorAll('[data-v2-onset-readout]')) {
     field.hidden=!v2Generation; field.querySelector('input').disabled=!onsetSupported;
@@ -3022,7 +3137,7 @@ function updateFamilyFields() {
   if(targetHint)targetHint.textContent=v2Generation?"等级作为模型软条件，实际难度仍需试玩确认。":"先使用等级基准，再按需要微调。";
   if(!generationInspection.data || generationInspection.path!==valueOrDefault("#checkpointPath","").trim()) {
     const status=element("#generationCheckpointStatus");
-    if(status)status.textContent=v2Generation?"已使用 Composer v2 最新默认；提交时自动检查 checkpoint，旧模型不支持的项会停用。":"尚未检查。选择 checkpoint 并检查后显示对应模型族参数。";
+    if(status)status.textContent=v2Generation?`当前参数适用于 ${composerFamilyLabel(currentGenerationFamily())}。提交时自动检查 checkpoint。`:"尚未检查。选择 checkpoint 并检查后显示对应模型族参数。";
   }
   document.querySelectorAll("[data-training-family]").forEach((target) => {
     target.hidden = !familyFieldVisible(target.dataset.trainingFamily, currentModelFamily());
@@ -3032,12 +3147,12 @@ function updateFamilyFields() {
   });
   const songTraining = ["song_form_v1", "song_form_v2"].includes(currentModelFamily());
   const streamTraining = currentModelFamily() === "chart_stream_v1";
-  const composerTraining = ["chart_composer_v1","chart_composer_v2"].includes(currentModelFamily());
+  const composerTraining = currentModelFamily() === "chart_composer_v1" || usesComposerV2Controls(currentModelFamily());
   for(const id of ["epochs","learningRate","batchSize","gradAccumulation","device","qualityEnabled","resetOptimizer"]) {
-    const field=element("#"+id)?.closest(".field, .checkbox-field");if(field)field.hidden=currentModelFamily()==="chart_composer_v2";
+    const field=element("#"+id)?.closest(".field, .checkbox-field");if(field)field.hidden=usesComposerV2Controls(currentModelFamily());
   }
-  if(element('#trainingQuality'))element('#trainingQuality').hidden=currentModelFamily()==='chart_composer_v2';
-  const quickSettings=element("#trainingRunGroup")?.querySelector?.(".quick-settings");if(quickSettings)quickSettings.hidden=currentModelFamily()==="chart_composer_v2";
+  if(element('#trainingQuality'))element('#trainingQuality').hidden=usesComposerV2Controls(currentModelFamily());
+  const quickSettings=element("#trainingRunGroup")?.querySelector?.(".quick-settings");if(quickSettings)quickSettings.hidden=usesComposerV2Controls(currentModelFamily());
   ["#dModel", "#nhead", "#numLayers", "#dimFeedforward", "#trainMaxTokens", "#segmentBeats", "#maxAudioTokens",
    "#conditionMaskProb", "#conditionDefault", "#conditionDropout", "#contextDropout", "#dropout", "#weightDecay",
    "#plannerProfile", "#planLossWeight", "#planTeacherMix", "#onsetProfile", "#onsetLossWeight", "#actionStateProfile",
@@ -3067,9 +3182,20 @@ function updateFamilyFields() {
   updateGenerationCapabilityControls();
   if (typeof syncV2ChartLevel === "function") syncV2ChartLevel();
   const family = currentModelFamily();
+  const trainingLabel = composerFamilyLabel(family);
+  const generationLabel = composerFamilyLabel(currentGenerationFamily());
+  const trainingHeading = element("#composerV2TrainingControls h3");
+  if (trainingHeading) trainingHeading.textContent = family === "levare_v1"
+    ? `${trainingLabel} 连续事件训练` : "Composer v2 连续事件训练（主推路线）";
+  const trainingBadge = element("#composerV2TrainingControls .workflow-group-heading .step");
+  if (trainingBadge) trainingBadge.textContent = trainingLabel.toUpperCase();
+  const generationHeading = element("#composerV2GenerationControls h3");
+  if (generationHeading) generationHeading.textContent = `${generationLabel} 生成`;
   const dirHelp = element("#checkpointDirHelp");
   if (dirHelp) {
-    dirHelp.textContent = family === "chart_composer_v2"
+    dirHelp.textContent = family === "levare_v1"
+      ? "levare_v1_last.pt / levare_v1_best.pt / levare_v1_inference.pt"
+      : usesComposerV2Controls(family)
       ? "composer_v2_last.pt / composer_v2_best.pt / composer_v2_inference.pt；与其他模型族分开保存。"
       : family === "chart_stream_v1"
       ? "chart_stream_v1 产物为 stream_last.pt；与 event / song_form checkpoint 不兼容。"
@@ -3088,7 +3214,7 @@ function updateFamilyFields() {
       : "未填 tempo map 时，留空使用自动估计 BPM，填写则采用该值；auto 会额外使用高置信度变速点。填写 tempo map 后，其 beat 0 BPM 与变速点优先。";
   }
   const preprocessHelp = element("#preprocessFamilyStatus");
-  if (preprocessHelp) preprocessHelp.textContent = family === "chart_composer_v2"
+  if (preprocessHelp) preprocessHelp.textContent = usesComposerV2Controls(family)
     ? "Composer v2 读取训练来源中的音频和谱面；MERT 特征存放在独立缓存中，不复用 v1 模型和训练状态。请先准备 manifest，再开始训练。"
     : family === "chart_stream_v1"
     ? "chart_stream_v1 复用 event source manifest 和有理音频缓存，但训练目标是整曲连续事件流；不生成分段 EOS 或 fixed-frame labels。"
@@ -3411,7 +3537,7 @@ function songFormTrainingPayload(options = {}) {
 }
 // Shared by "开始训练" and the one-click button, so both send the same settings.
 function trainingPayload(options = {}) {
-  if (currentModelFamily() === "chart_composer_v2") return composerV2TrainingPayload(options);
+  if (usesComposerV2Controls(currentModelFamily())) return composerV2TrainingPayload(options);
   if (currentModelFamily() === "chart_stream_v1") return chartStreamTrainingPayload(options);
   if (currentModelFamily() === "chart_composer_v1") return chartComposerTrainingPayload(options);
   if (["song_form_v1", "song_form_v2"].includes(currentModelFamily())) return songFormTrainingPayload(options);
@@ -4029,7 +4155,7 @@ function applyEventSetFreshDefaults() {
   }
 }
 function generationPayload() {
-  if(currentGenerationFamily()==="chart_composer_v2")return composerV2GenerationPayload();
+  if(usesComposerV2Controls(currentGenerationFamily()))return composerV2GenerationPayload();
   if (currentGenerationFamily() === "chart_stream_v1") return chartStreamGenerationPayload();
   if (currentGenerationFamily() === "chart_composer_v1") return chartComposerGenerationPayload();
   if (["song_form_v1", "song_form_v2"].includes(currentGenerationFamily())) return songFormGenerationPayload();
@@ -4319,7 +4445,7 @@ function updateDatasetButtons() {
     "#preprocessButton": busy,
     "#inspectManifestButton": busy,
     "#trainButton": busy,
-    "#autoPipelineButton": busy || (typeof currentModelFamily==="function" && currentModelFamily()==="chart_composer_v2") || selectedTrainingManifests().length > 1,
+    "#autoPipelineButton": busy || (typeof currentModelFamily==="function" && usesComposerV2Controls(currentModelFamily())) || selectedTrainingManifests().length > 1,
     "#goldScanButton": busy,
     "#goldBuildButton": busy,
     "#goldDesignerListButton": busy,
@@ -4345,7 +4471,7 @@ function updateDatasetButtons() {
 function updateV2SongLayers() {
   const field = element('#v2TrainSongLayers');
   if (!field) return;
-  const usesCheckpoint = currentModelFamily()==='chart_composer_v2' && currentTrainingMode()!=='fresh';
+  const usesCheckpoint = usesComposerV2Controls(currentModelFamily()) && currentTrainingMode()!=='fresh';
   if (!usesCheckpoint) {
     if (field.dataset.beforeCheckpointSongLayers !== undefined) {
       field.value = field.dataset.beforeCheckpointSongLayers;
@@ -4362,7 +4488,7 @@ function updateV2SongLayers() {
 
 function updateTrainingControls() {
   updateV2SongLayers();
-  const v2Resume=currentModelFamily()==="chart_composer_v2" && currentTrainingMode()==="resume";
+  const v2Resume=usesComposerV2Controls(currentModelFamily()) && currentTrainingMode()==="resume";
   const smokePreset = element("#v2TrainSmokePreset");
   if (smokePreset) {
     smokePreset.disabled = v2Resume;
@@ -4387,19 +4513,52 @@ function updateTrainingControls() {
         delete node.dataset.beforeResumeMusicalContext;
       }
       const resourceBudget = ['cuda_memory_budget_gb','audio_cache_gb','save_every','early_stopping_patience','activation_checkpointing','batch_size','grad_accumulation','batch_layout','attention_projection_packing','decoder_flash_attention','hand_label_workers'].includes(key);
-      node.disabled=(v2Resume && !resourceBudget) || (currentModelFamily()==='chart_composer_v2' && currentTrainingMode()==='finetune' && v2Fixed.has(key));
+      node.disabled=(v2Resume && !resourceBudget) || (usesComposerV2Controls(currentModelFamily()) && currentTrainingMode()==='finetune' && v2Fixed.has(key));
       node.title=node.disabled?'继承 checkpoint 的固定设置；模型合同变化需要从头训练。':'';
       if(v2Resume && V2_INHERITED_LEARNING_FIELDS.includes(key))
         node.title='断点续训沿用检查点。更改此项请在新目录微调。';
     }
   }
+  const levare = currentModelFamily() === "levare_v1";
+  const targetEvents = element('#v2TrainTrainingWindowEvents');
+  const inspection = checkpointInspection.key === currentCheckpointKey() ? checkpointInspection.data : null;
+  if (targetEvents && currentTrainingMode() !== 'fresh' && inspection?.valid
+      && inspection.model_config?.sequence_policy !== 'continuous_events_v1') {
+    targetEvents.disabled = true;
+    targetEvents.title = '此检查点使用旧版窗口。';
+  }
+  const memoryPolicy = element("#v2TrainActivationCheckpointing");
+  const auxiliaryMemory = memoryPolicy?.querySelector('option[value="auxiliary"]');
+  if (auxiliaryMemory) {
+    auxiliaryMemory.hidden = auxiliaryMemory.disabled = !levare;
+    if (!levare && memoryPolicy.value === 'auxiliary') memoryPolicy.value = 'auto';
+  }
+  for (const [id, levareLabel] of [
+    ["v2TrainFutureConfigurationPolicy", "自动（新训练用乐句衔接与留白，已有模型沿用检查点）"],
+    ["v2TrainSpatialPolicy", "自动（新训练学习盘面走势，已有模型沿用检查点）"],
+    ["v2TrainHandPlanPolicy", "自动（新训练使用动作预判与手顺反馈，已有模型沿用检查点）"],
+  ]) {
+    const option = element("#" + id)?.querySelector('option[value="auto"]');
+    if (option) {
+      option.dataset.composerLabel ??= option.textContent;
+      option.textContent = levare ? levareLabel : option.dataset.composerLabel;
+    }
+  }
+  const intentLabel = element("#composerV2TrainIntentField");
+  if (intentLabel) intentLabel.hidden = levare;
+  const intentNote = element("#levareTrainIntentNote");
+  if (intentNote) intentNote.hidden = !levare;
+  const preferencesHelp = element("#levarePreferencesHelp");
+  if (preferencesHelp) preferencesHelp.textContent = v2Resume
+    ? "留空会沿用检查点记录的对照文件。迁移路径时请选择同一份内容。"
+    : "可以粘贴工作台的候选反馈文件路径。留空时关闭这项训练。";
   const v2LocalAudio=element('#v2TrainLocalAudioBlockBeats');
   const intentField=element('#v2TrainIntentPolicy');
   if(intentField) {
     const inspected=checkpointInspection.key===currentCheckpointKey() && checkpointInspection.data?.valid
       ? checkpointInspection.data : null;
     const windowModel=currentTrainingMode()!=='fresh' && inspected?.sequence_policy==='window_v1';
-    if(windowModel)intentField.disabled=true;
+    if (windowModel || levare) intentField.disabled=true;
     if(windowModel && element('#v2TrainHandPlanPolicy'))element('#v2TrainHandPlanPolicy').disabled=true;
     element('#v2TrainIntentHelp').textContent=v2Resume
       ? '断点续训沿用检查点的编排构思设置。'
@@ -4419,7 +4578,22 @@ function updateTrainingControls() {
     if(input && element('#v2Train'+policy)?.value==='off')input.disabled=true;
   }
   const scope=element('#v2TrainFinetuneScope');
-  if(scope)scope.disabled=currentTrainingMode()!=='finetune';
+  if (scope) {
+    scope.disabled = currentTrainingMode() !== 'finetune';
+    for(const option of scope.querySelectorAll('option[value^="levare_"]')) {
+      option.hidden=currentModelFamily()!=='levare_v1';
+      if(option.hidden && scope.value===option.value)scope.value='auto';
+    }
+    const learnedHelp=element('#v2TrainFinetuneHelp');
+    if(learnedHelp)learnedHelp.textContent=currentModelFamily()==='levare_v1'
+      ? '先用人写的谱训练「学整段写法」。再用保存的检查点训练「听歌选写法」，教模型判断每段音乐适合怎么写。'
+      : '首次在已有模型启用编排构思时，自动只训练构思模块，沿用检查点已有的音乐、写法和音频设置。';
+    const intentOnly = scope.querySelector('option[value="intent_only"]');
+    if (intentOnly) {
+      intentOnly.disabled = currentModelFamily() === "levare_v1";
+      if (intentOnly.disabled && scope.value === "intent_only") scope.value = "auto";
+    }
+  }
   if (v2LocalAudio && v2Resume) v2LocalAudio.title='断点续训沿用检查点。可以在新目录微调时改为相邻两拍共享。';
   const v2LocalAudioHelp=element('#v2TrainLocalAudioBlockHelp');
   if(v2LocalAudioHelp) v2LocalAudioHelp.textContent=v2Resume
@@ -4427,7 +4601,7 @@ function updateTrainingControls() {
     : '共享可加快训练，拍内起音仍逐拍计算。更改此项请在新目录微调。';
   const autoQuality=element('#v2TrainAutoQualityPolicy');
   if (autoQuality) autoQuality.disabled=v2Resume || !checkedOrDefault('#v2TrainQualityEnabled',true);
-  if (currentModelFamily()==='chart_composer_v2') renderV2AutoQualitySources();
+  if (usesComposerV2Controls(currentModelFamily())) renderV2AutoQualitySources();
   updateV2DifficultyControls();
   const validationSource=element("#v2TrainValidationSource")?.value||"auto";
   const v2Validation=element("#v2TrainValidationManifest");if(v2Validation)v2Validation.disabled=v2Resume||validationSource!=="manual";
@@ -4856,7 +5030,8 @@ function composerGenerationSummary(task) {
   if(task.kind==="composer_v2_generate") {
     const report=task.result?.composer_v2_report||{},settings=task.result?.effective_settings||{};
     if(Array.isArray(task.result?.composer_v2_batch?.charts))return composerV2CompletionMessage(task);
-    if(settings.count>1)return `Composer v2 批量任务：${settings.count} 张，起始 seed ${settings.seed}；逐张独立保存，完成后在顶部预览切换。`;
+    const label = composerFamilyLabel(task.result?.model_family);
+    if(settings.count>1)return `${label} 批量任务：${settings.count} 张，起始 seed ${settings.seed}；逐张独立保存，完成后在顶部预览切换。`;
     const scope=report.recovery_budget_scope==="forward_progress_v2"?"单处":"全曲";
     const sampling=report.sampling_policy;
     const settingsSummary=sampling?.rng_policy==='separate_timing_action_v1'
@@ -4865,10 +5040,21 @@ function composerGenerationSummary(task) {
     const rankPolicy=report.phrase_search?.ranking_policy??report.phrase_search?.rank_policy;
     const rankSummary=rankPolicy==='music_plan_v1'?'按音乐与预测动作选优；':rankPolicy==='music_flow_v1'?'按音乐选优；':rankPolicy==='likelihood_veto_v1'?'似然重排＋手感底线降序；':rankPolicy==='comfort_v2'?'左右手手感评分；':'';
     const intent=report.phrase_intent;
-    const intentSummary=({selected:intent?.max_logit_shift>0?'构思已引导局部试写；':'已选编排构思；',
+    const activeOperations = intent?.active_operations;
+    const acceptedTransactions = report.levare_review?.accepted_transactions;
+    const reviewSummary = report.levare_review?.status === "disabled"
+      ? "草稿复核关闭；"
+      : Number.isInteger(acceptedTransactions) ? `草稿复核接受 ${acceptedTransactions} 次修改；` : "";
+    const learnedSummary = intent?.requested === 'learned' ? ({
+      selected:'本次选到了新构思。',
+      abstained:'本次没选到合适的新构思，沿用原有构思。',
+    })[intent.learned_status] : undefined;
+    const intentSummary = learnedSummary ?? (Number.isInteger(activeOperations) && intent.status !== "off"
+      ? `本次启用 ${activeOperations} 项编排构思；`
+      : ({selected:intent?.max_logit_shift>0?'构思已引导局部试写；':'已选编排构思；',
       abstained:'构思未通过适用性判断；'})[intent?.status]
-      ?? (intent?.requested==='off'?'已关闭编排构思；':'');
-    return `Composer v2；实际 seed ${report.seed??settings.seed??"未记录"}；${settingsSummary}${rankSummary}${intentSummary}候选数 ${report.candidates??settings.candidates??"未记录"}；${scope}冲突恢复预算 ${report.recovery_budget??report.rollback_windows??settings.rollback_windows??2} 次；全曲实际撤回 ${report.rollbacks_count??report.rollbacks?.length??0} 次，Hold时值修复 ${report.duration_repairs_count??report.duration_repairs?.length??0} 次；放行冲突事件 ${report.accepted_with_conflicts_count??0} 个；详见 .composer_v2.json 和冲突报告，仍需试听与游玩检查。`;
+      ?? (intent?.requested==='off'?'已关闭编排构思；':''));
+    return `${label}；实际 seed ${report.seed??settings.seed??"未记录"}；${settingsSummary}${rankSummary}${intentSummary}${reviewSummary}候选数 ${report.candidates??settings.candidates??"未记录"}；${scope}冲突恢复预算 ${report.recovery_budget??report.rollback_windows??settings.rollback_windows??2} 次；全曲实际撤回 ${report.rollbacks_count??report.rollbacks?.length??0} 次，Hold时值修复 ${report.duration_repairs_count??report.duration_repairs?.length??0} 次；放行冲突事件 ${report.accepted_with_conflicts_count??0} 个；详见 .composer_v2.json 和冲突报告，仍需试听与游玩检查。`;
   }
   if (task.kind !== "composer_generate") return null;
   const result=task.result||{},report=result.composer_report||{},settings=result.effective_settings||{};
@@ -5262,7 +5448,7 @@ function updateZeroUnmarkedTrainingNotice() {
   if (!warning) return;
   const zeroItems = selectedDatasetItems().filter(isZeroUnmarkedDataset);
   const disabled = !checkedOrDefault("#v2TrainQualityEnabled", true);
-  warning.hidden = !(currentModelFamily() === "chart_composer_v2" && zeroItems.length > 0 && disabled);
+  warning.hidden = !(usesComposerV2Controls(currentModelFamily()) && zeroItems.length > 0 && disabled);
   if (!warning.hidden) {
     warning.textContent = `所选的 ${zeroItems.map((item) => item.name || item.path).join("、")} 只学习已确认内容。请开启「使用已保存的质量标注和训练示范」后再开始训练。`;
   }
@@ -5367,6 +5553,7 @@ function selectedDatasetItems() {
 function effectiveHandPolicy() {
   const choice = valueOrDefault('#v2TrainHandPlanPolicy','auto');
   if (currentTrainingMode()!=='resume' && choice!=='auto') return choice;
+  if (currentModelFamily() === "levare_v1" && currentTrainingMode() === "fresh") return "contact_memory_v2";
   return currentTrainingMode()!=='fresh' && checkpointInspection.key===currentCheckpointKey()
     && checkpointInspection.data?.model_config?.hand_plan_policy || 'off';
 }
@@ -5375,7 +5562,7 @@ function handPlanEnabled() {
 }
 
 function mechanicsTrainingSources(manifests, includeResume=false) {
-  if (currentModelFamily()!=='chart_composer_v2') return [];
+  if (!usesComposerV2Controls(currentModelFamily())) return [];
   if (currentTrainingMode()==='resume') {
     if (!includeResume || checkpointInspection.key!==currentCheckpointKey()) return [];
     const inherited=checkpointInspection.data?.mechanics_manifests || [];
@@ -5394,7 +5581,7 @@ function renderMechanicsSources() {
   if (!group) return;
   const items=selectedDatasetItems().filter(i=>i.manifest && i.prepared!==false);
   const hasRoles=mechanicsTrainingSources(items.map(i=>i.manifest),true).length>0;
-  const enabled=currentModelFamily()==='chart_composer_v2' && (handPlanEnabled() || hasRoles);
+  const enabled=usesComposerV2Controls(currentModelFamily()) && (handPlanEnabled() || hasRoles);
   group.hidden=!enabled;
   if (!enabled) return;
   const resume=currentTrainingMode()==='resume';
@@ -5420,7 +5607,7 @@ function renderV2AutoQualitySources() {
   const group=element('#v2AutoQualitySources');
   if (!group) return;
   const items=selectedDatasetItems().filter(item=>item.manifest && item.prepared!==false);
-  group.hidden=currentModelFamily()!=='chart_composer_v2' || !items.length;
+  group.hidden=!usesComposerV2Controls(currentModelFamily()) || !items.length;
   if (group.hidden) return;
   const list=element('#v2AutoQualitySourceList');
   const key=JSON.stringify(items.map(item=>[item.manifest,item.name]));
@@ -5747,7 +5934,7 @@ const TRAINING_PREVIEW_KINDS = {
 };
 
 function trainingSourcePreviewOptions() {
-  if (currentModelFamily() !== "chart_composer_v2") return null;
+  if (!usesComposerV2Controls(currentModelFamily())) return null;
   const payload = composerV2TrainingPayload();
   const keys = ["mode", "quality_enabled", "auto_quality_policy", "auto_quality_manifests", "mechanics_manifests", "hand_plan_policy", "difficulty_source", "min_level", "max_level",
     "min_declared_level", "difficulty_slots", "limit_charts", "cache_dir", "init_checkpoint",
@@ -5756,7 +5943,7 @@ function trainingSourcePreviewOptions() {
 }
 
 function trainingSourcePreviewKey() {
-  return JSON.stringify([trainingSourcePaths(), selectedTrainingManifests(), trainingSourcePreviewOptions()]);
+  return JSON.stringify([currentModelFamily(), trainingSourcePaths(), selectedTrainingManifests(), trainingSourcePreviewOptions()]);
 }
 
 function setTrainingSourcePreviewStatus(message, kind = "") {
@@ -6018,7 +6205,7 @@ async function inspectManifest({ preview = true } = {}) {
     `过滤原因：${reasonText}`,
     `音频状态：${Object.entries(data.audio_statuses || {}).map(([key, count]) => `${key}=${count}`).join(", ") || "无"}`,
   ];
-  if(['chart_composer_v2','chart_composer_v1','song_form_v1','song_form_v2','chart_stream_v1'].includes(currentModelFamily()))lines.push('这是清单 QC 统计；实际训练还会重新解析、应用训练过滤和质量标注，并按验证设置划分');
+  if(['chart_composer_v2','levare_v1','chart_composer_v1','song_form_v1','song_form_v2','chart_stream_v1'].includes(currentModelFamily()))lines.push('这是清单 QC 统计；实际训练还会重新解析、应用训练过滤和质量标注，并按验证设置划分');
   setManifestStatus(lines.join("｜"), data.usable_difficulty_count > 0 ? "good" : "warn");
   renderProcessingErrors(data.processing_errors || []);
   const validation = element("#validationManifestPath");
@@ -6614,15 +6801,16 @@ async function inspectCheckpoint({ autoPreprocess = false, preserveEditableConfi
     else setCheckpointStatus((data.errors || []).join("；") || "song-form checkpoint 不可用于当前模式", "warn");
     updateTrainingControls(); return data;
   }
-  if (currentModelFamily() === "chart_composer_v2") {
-    if(!checkpointPath)throw new Error("请填写 Composer v2 checkpoint 路径");
+  if (usesComposerV2Controls(currentModelFamily())) {
+    const family = currentModelFamily(), label = composerFamilyLabel(family);
+    if(!checkpointPath)throw new Error(`请填写 ${label} checkpoint 路径`);
     const request=++checkpointInspectRequest,key=currentCheckpointKey();
-    const data=await api("/api/composer-v2/inspect",{checkpoint:checkpointPath});
+    const data=await api("/api/composer-v2/inspect",{checkpoint:checkpointPath, model_family:family});
     if(request!==checkpointInspectRequest || key!==currentCheckpointKey())return null;
     const allowed=!!data.valid && (mode==="resume"?data.can_resume:data.can_init);
     data.valid=allowed;checkpointInspection={key,data};
     if(allowed)applyComposerV2Inspection(data,{preserveEditableBatch:preserveEditableConfig});
-    setCheckpointStatus(allowed?"Composer v2 checkpoint 可用于当前训练方式":data.error||(data.errors||[]).join("；")||"检查点不支持当前训练方式",allowed?"good":"warn");
+    setCheckpointStatus(allowed?`${label} checkpoint 可用于当前训练方式`:data.error||(data.errors||[]).join("；")||"检查点不支持当前训练方式",allowed?"good":"warn");
     const box=element("#checkpointDetails");if(box){box.hidden=false;box.textContent=JSON.stringify(data,null,2);}
     updateTrainingControls();return data;
   }
@@ -6712,16 +6900,22 @@ async function inspectGenerationCheckpoint() {
   setGenerationStatus("正在检查生成 checkpoint...");
   // Generation follows the checkpoint's own schema, independently of the
   // training-family selection. The common inspector delegates form models.
-  const selectedFamily = currentModelFamily();
   const data = await api("/api/checkpoint/inspect", { checkpoint_path: checkpointPath, mode: "generate" });
   data.model_family = data.model_family || data.family;
+  const selected = valueOrDefault("#generationModelFamily", "");
+  if (selected && selected !== data.model_family) {
+    data.valid = false;
+    data.error = `检查点属于 ${data.model_family || "未知模型族"}，当前选择 ${composerFamilyLabel(selected)}。`;
+    data.errors = [data.error];
+  }
   if (request !== generationInspectRequest || checkpointPath !== valueOrDefault("#checkpointPath", "").trim()) return null;
   generationInspection = { path: checkpointPath, data };
   updateFamilyFields();
   updateEventSetControls();
-  if(data.model_family==="chart_composer_v2") {
-    setGenerationStatus(data.valid?`Composer v2 checkpoint 可用于生成；${data.generation_capabilities?.continuous_time?'连续事件（无固定拍数输出边界）':'旧窗口方式'}；条件策略 ${data.condition_contract?.policy||'level_only_v1'}${data.condition_contract?.policy==='radar_style_v1'?'':'；未训练 Radar / Style 能力'}`:data.error||(data.errors||[]).join("；")||"Composer v2 checkpoint 不可用",data.valid?"good":"warn");
-    const box=element("#generationPlannerStatus");if(box)box.textContent=`模型族：chart_composer_v2；${data.generation_capabilities?.continuous_time?"连续事件；仅歌曲结束有EOS":"旧点：固定窗口结束符"}`;
+  if(usesComposerV2Controls(data.model_family)) {
+    const label = composerFamilyLabel(data.model_family);
+    setGenerationStatus(data.valid?`${label} checkpoint 可用于生成；${data.generation_capabilities?.continuous_time?'连续事件（无固定拍数输出边界）':'旧窗口方式'}；条件策略 ${data.condition_contract?.policy||'level_only_v1'}${data.condition_contract?.policy==='radar_style_v1'?'':'；未训练 Radar / Style 能力'}`:data.error||(data.errors||[]).join("；")||`${label} checkpoint 不可用`,data.valid?"good":"warn");
+    const box=element("#generationPlannerStatus");if(box)box.textContent=`模型族：${data.model_family}；${data.generation_capabilities?.continuous_time?"连续事件；仅歌曲结束有EOS":"旧点：固定窗口结束符"}`;
     window.MaichartWorkflow?.refresh();
     return data;
   }
@@ -6957,11 +7151,14 @@ async function submitTrain(options = {}) {
   if (hasZeroUnmarkedSource && payload.quality_enabled === false) {
     throw new Error("当前已勾选候选库或审核示范库（未审部分默认零权重），必须开启质量标注与训练示范开关，防止未审内容泄露或示范失效。");
   }
-  if(payload.model_family==="chart_composer_v2") {
+  if(usesComposerV2Controls(payload.model_family)) {
     validateV2NumericInputs('#composerV2TrainingControls');
     if(payload.musical_relation_fraction>=1)throw new Error('乐句强化上限须小于 1。');
     if(options.autoPreprocess)throw new Error("Composer v2 请先准备训练 manifest");
     const backend=await api("/api/status");
+    if (payload.model_family === "levare_v1" && !backend.training_capabilities?.levare_v1_training) throw new Error("当前后台不支持 Levare v1 训练。");
+    if(payload.finetune_scope?.startsWith('levare_phrase_') && !backend.training_capabilities?.levare_phrase_codes)
+      throw new Error('微调新构思需要新版 WebUI 后台。');
     assertV2AutoQualitySources(payload,backend.training_capabilities);
     if((payload.intent_policy ?? 'auto')!=='auto' && !backend.training_capabilities?.composer_v2_phrase_intent)
       throw new Error('显式选择编排构思学习需要新版 WebUI 后台。');
@@ -6986,6 +7183,10 @@ async function submitTrain(options = {}) {
     }
     if ((payload.activation_checkpointing ?? 'auto') !== 'auto' && backend.training_capabilities?.composer_v2_activation_checkpointing !== true) {
       throw new Error('指定训练显存优化方式需要更新后的 WebUI 后台，请重启后台后提交。');
+    }
+    if ((payload.training_window_events !== undefined || payload.activation_checkpointing === 'auxiliary')
+        && !backend.training_capabilities?.composer_v2_training_window_events) {
+      throw new Error('当前后台还未支持训练片段长度与额外写谱显存设置，请更新后台后提交。');
     }
     if ((payload.attention_projection_packing ?? 'auto') !== 'auto' && !backend.training_capabilities?.composer_v2_attention_projection_packing) {
       throw new Error('合并注意力投影需要新版 WebUI 后台。');
@@ -7556,6 +7757,7 @@ function applyV2GenPreset(presetName) {
         v2GenerateForwardFeasibility: "balanced_v1", v2GenerateCount: 1,
         v2GenerateTemperature: 0.9, v2GenerateTopP: 0.95,
         v2GenerateActionTemperature: 0.9, v2GenerateActionTopP: 0.95,
+        v2GenerateIntentMode: "auto", v2GenerateIntentTemperature: "", v2GenerateIntentTopP: "",
       },
       note: '已套用「推荐稳妥写谱」。先定节奏，再试写两种配置，并启用防撞尾与下笔前防锁。',
     },
@@ -7587,6 +7789,8 @@ function applyV2GenPreset(presetName) {
   const chosen = presets[presetName];
   if (!chosen) return;
   const {v2GeneratePhraseRankPolicy: rank, ...controls} = chosen.values;
+  const levare = currentGenerationFamily() === "levare_v1";
+  if (levare) controls.v2GenerateLevareReview = true;
   applyControlMap(controls);
   updateV2BatchControls();
   if (rank) applyControlMap({v2GeneratePhraseRankPolicy: rank});
@@ -7595,6 +7799,8 @@ function applyV2GenPreset(presetName) {
   const status = element("#v2GenPresetStatus");
   if (status) status.textContent = legacy
     ? '已应用当前模型支持的设置。该模型使用旧窗口生成，比较整段写法与自动精修停用。'
+    : levare
+    ? "已套用预设，并开启完整草稿复核。"
     : chosen.note;
   saveSettings();
 }
@@ -8760,15 +8966,18 @@ async function startGenerate() {
   finally { generationSubmitting = false; if (button) button.disabled = false; }
 }
 
+async function ensureComposerV2GenerationCheckpoint() {
+  const checkpoint = valueOrDefault("#checkpointPath", "").trim();
+  if (checkpoint && (generationInspection.path !== checkpoint || !generationInspection.data?.valid)) {
+    const checked = await inspectGenerationCheckpoint();
+    if (!checked?.valid) throw new Error(checked?.error || "生成检查点不可用");
+  }
+}
+
 async function submitGenerate() {
   setWorkspaceMode("generation");
-  const checkpoint=valueOrDefault('#checkpointPath','').trim();
-  if((typeof currentGenerationFamily==='function'?currentGenerationFamily():null)==='chart_composer_v2' && checkpoint &&
-      (generationInspection.path!==checkpoint || !generationInspection.data?.valid)) {
-    const checked=await inspectGenerationCheckpoint();
-    if(!checked?.valid)throw new Error(checked?.error||'Composer v2 检查点不可用');
-  }
-  if ((typeof currentGenerationFamily === "function" ? currentGenerationFamily() : null) === "chart_composer_v2"
+  if (usesComposerV2Controls(currentGenerationFamily())) await ensureComposerV2GenerationCheckpoint();
+  if (usesComposerV2Controls(currentGenerationFamily())
       && typeof refreshAudioMetadataFromPath === "function"
       && valueOrDefault("#audioPath", "").trim()) {
     await refreshAudioMetadataFromPath();
@@ -8776,9 +8985,10 @@ async function submitGenerate() {
   const payload = generationPayload();
   if (!payload.checkpoint) throw new Error("请先上传或填写 checkpoint 路径");
   if (!payload.audio) throw new Error("请先导入音频或填写音频路径");
-  if(payload.model_family==="chart_composer_v2") {
+  if(usesComposerV2Controls(payload.model_family)) {
     validateV2NumericInputs('#composerV2GenerationControls');validateV2NumericInputs('#generationTargetGroup');
     const status=await api("/api/status");
+    if (payload.model_family === "levare_v1" && !status.training_capabilities?.levare_v1_generation) throw new Error("当前后台不支持 Levare v1 生成。");
     if(status.training_capabilities?.composer_v2_api_contract!=="composer_v2_continuous_events_v3")throw new Error("当前后台不支持 Composer v2 条件与自动节拍合同，请重启为更新后的 WebUI 后台再提交；请先妥善处理正在运行的任务。");
     if(payload.intensity_profile && !status.training_capabilities?.composer_v2_intensity_curve)throw new Error('编辑曲线需要更新后的 WebUI 后台。');
     requireV2ExhaustionSupport(status,payload);
@@ -9173,14 +9383,24 @@ on("#tapOnSlideThresholdMs", "change", () => {
 });
 
 // Training panel
+on("#levarePreferencesFile", "change", (event) =>
+  upload("levare_preferences", event.target.files[0], "#levarePreferencesPath", "#levarePreferencesUploadStatus"));
 on("#trainingCompatibility", "change", updateTrainingModelChoices);
+on("#generationModelFamily", "change", () => {
+  generationInspectRequest += 1;
+  generationInspection = { path: "", data: null };
+  updateFamilyFields();
+  updateEventSetControls();
+  window.MaichartWorkflow?.refresh();
+  saveSettings();
+});
 on("#modelFamily", "change", () => {
   generationInspectRequest += 1;
   checkpointInspectRequest += 1;
-  if(currentModelFamily()==="chart_composer_v2" && currentTrainingMode()==="fresh") {
-    const directory=element("#checkpointDir");if(directory)directory.value="checkpoints/chart_composer_v2";
-  } else if(element("#checkpointDir")?.value==="checkpoints/chart_composer_v2") {
-    element("#checkpointDir").value="checkpoints/"+currentModelFamily();
+  const directory = element("#checkpointDir");
+  if (directory && (currentModelFamily() === "chart_composer_v2" && currentTrainingMode() === "fresh"
+      || ["checkpoints/chart_composer_v2", "checkpoints/levare_v1"].includes(directory.value.trim()))) {
+    directory.value = "checkpoints/" + currentModelFamily();
   }
   generationInspection = { path: "", data: null };
   invalidateCheckpointInspection(currentTrainingMode() === "fresh" ? "" : "请检查已有模型。");
@@ -9251,6 +9471,11 @@ on('#v2AutoQualitySourceList','change',event=>{
 });
 on('#v2GenerateCount','input',()=>{updateV2BatchControls();saveSettings();});
 on('#v2GenerateParallel','input',()=>{updateV2BatchControls();saveSettings();});
+on('#v2GenerateLevareReview', 'change', () => {
+  markActivePresetChip('data-v2-gen-preset', '');
+  window.MaichartWorkflow?.refresh();
+  saveSettings();
+});
 on('#v2GeneratePhraseSearch','change',()=>{updateV2BatchControls();saveSettings();});
 for(const selector of ['#v2GenerateSelfRefine','#v2GenerateConfigurationRecovery'])
   on(selector,'change',()=>{updateV2BatchControls();saveSettings();});

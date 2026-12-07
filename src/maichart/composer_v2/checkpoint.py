@@ -8,6 +8,7 @@ from pathlib import Path
 import tempfile
 import time
 import torch
+from maichart.levare.family import PHRASE_SCOPES
 from .codec import ComponentCodec
 from . import hand_plan, intent_policy, spatial_policy
 from .conditions import LEVEL_ONLY,RADAR_STYLE,condition_contract,policy_from_config
@@ -19,6 +20,14 @@ from .defaults import (
 
 FAMILY="chart_composer_v2"
 SCHEMA="maichart-composer-v2-checkpoint-v1"
+
+def schema_for(family):
+    if family == 'levare_v1':
+        return 'maichart-levare-v1-checkpoint-v1'
+    if family == FAMILY:
+        return SCHEMA
+    raise ValueError('Unknown checkpoint family')
+
 
 def _replace_checkpoint(temporary, path):
     """Keep atomic publication while tolerating short Windows file locks."""
@@ -48,7 +57,7 @@ def read(path):
     return payload
 
 def save(path,payload):
-    if payload.get("schema")!=SCHEMA or payload.get("family")!=FAMILY:
+    if payload.get("schema")!=schema_for(payload.get("family")):
         raise ValueError("Refusing to save a foreign Composer v2 checkpoint")
     path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
     descriptor,temporary=tempfile.mkstemp(prefix=path.name+".",suffix=".tmp",dir=path.parent)
@@ -65,7 +74,8 @@ def save_epoch_snapshot(last_path, epoch, interval):
     if interval <= 0 or epoch <= 0 or epoch % interval:
         return None
     last_path = Path(last_path)
-    target = last_path.with_name(f"composer_v2_epoch_{epoch:03d}.pt")
+    prefix = "levare_v1" if last_path.name == "levare_v1_last.pt" else "composer_v2"
+    target = last_path.with_name(f"{prefix}_epoch_{epoch:03d}.pt")
     descriptor, temporary = tempfile.mkstemp(prefix=target.name+".", suffix=".tmp", dir=target.parent)
     try:
         with os.fdopen(descriptor, "wb") as destination, last_path.open("rb") as source:
@@ -80,19 +90,64 @@ def save_epoch_snapshot(last_path, epoch, interval):
 
 def inspect_payload(payload):
     errors=[]
-    if payload.get("schema")!=SCHEMA: errors.append("独立 Composer v2 checkpoint schema 不匹配")
-    if payload.get("family")!=FAMILY: errors.append("checkpoint 不属于 chart_composer_v2，不能加载 Composer v1 权重")
+    family = payload.get('family')
+    if family not in (FAMILY,'levare_v1') or payload.get("schema")!=schema_for(family): errors.append("独立 Composer v2 checkpoint schema 不匹配")
+    if family not in (FAMILY,'levare_v1'): errors.append("checkpoint 不属于 chart_composer_v2，不能加载 Composer v1 权重")
     config=payload.get("model_config") or payload.get("config")
     if not isinstance(config,dict): errors.append("缺少模型配置")
     training = payload.get('training_contract')
     saved_training = training if isinstance(training, dict) else {}
+    from .intensity import POLICIES as CURVE_POLICIES
     model_fields = config if isinstance(config, dict) else {}
+    if model_fields.get('family', FAMILY) != family:
+        errors.append('模型权重与配置的模型族不一致')
+    if family == 'levare_v1' and (not {'levare_codes.weight','levare_preference_score.weight','levare_human_evidence'}.issubset(
+            payload.get('model_state_dict') or {}) or model_fields.get('sequence_policy') != 'continuous_events_v1'):
+        errors.append('缺少 Levare 构思权重或连续事件配置')
     continuous = model_fields.get('sequence_policy') == 'continuous_events_v1'
     intent = model_fields.get('intent_policy', 'off')
     if (intent not in intent_policy.CHOICES[1:] or (intent != 'off' and not continuous)
             or isinstance(training, dict) and saved_training.get('intent_policy', 'off') != intent):
         errors.append('编排构思设置与模型或训练合同不一致')
     weights = payload.get('model_state_dict')
+    phrase_writer = phrase_selector = False
+    if isinstance(weights, dict) and family == 'levare_v1':
+        grounded = model_fields.get('levare_action_grounding', False)
+        selection = model_fields.get('levare_action_selection', False)
+        if (type(selection) is not bool or selection and not grounded or
+                selection != any(k.startswith('levare_selector.') for k in weights)):
+            errors.append('Levare 分段构思选择器与检查点配置不符')
+        if selection is True:
+            from maichart.levare.selection import ActionSelector
+            with torch.device('meta'):
+                expected = ActionSelector().state_dict()
+            supplied = {k.removeprefix('levare_selector.'): v for k,v in weights.items() if k.startswith('levare_selector.')}
+            if (expected.keys() != supplied.keys() or any(not isinstance(supplied[k], torch.Tensor)
+                    or expected[k].shape != supplied[k].shape for k in expected)):
+                errors.append('Levare 分段构思权重缺失或尺寸不符')
+        local = weights.get('levare_local_action.weight')
+        if (type(grounded) is not bool or grounded != (local is not None) or
+                grounded and (not isinstance(local, torch.Tensor) or tuple(local.shape) != (32, model_fields.get('d_model')))):
+            errors.append('Levare 局部动作编码权重与构思配置不符')
+        free_codes = model_fields.get('levare_phrase_codes', False)
+        free_weights = {k.removeprefix('levare_phrase.'): v for k, v in weights.items() if k.startswith('levare_phrase.')}
+        if type(free_codes) is not bool or free_codes != bool(free_weights):
+            errors.append('Levare 新构思的权重和配置不符')
+        elif free_codes:
+            from maichart.levare.phrase_codes import PhraseCodes
+            width = model_fields.get('d_model')
+            if type(width) is int and width > 0:
+                with torch.device('meta'):
+                    expected = PhraseCodes(width).state_dict()
+                if expected.keys() == free_weights.keys() and all(isinstance(free_weights[k], torch.Tensor)
+                        and expected[k].shape == free_weights[k].shape for k in expected):
+                    writer, selector = (free_weights[k] for k in ('writer_updates', 'selector_updates'))
+                    phrase_writer = writer.device.type != 'meta' and writer.dtype == torch.long and bool(writer > 0)
+                    phrase_selector = phrase_writer and selector.dtype == torch.long and bool(selector > 0)
+                else:
+                    errors.append('Levare 新构思的权重缺失或尺寸不符')
+            else:
+                errors.append('Levare 新构思的模型宽度无效')
     plan=model_fields.get('hand_plan_policy','off')
     if (plan not in hand_plan.CHOICES[1:] or (plan!='off' and not continuous) or
             isinstance(training,dict) and saved_training.get('hand_plan_policy','off')!=plan):
@@ -159,7 +214,9 @@ def inspect_payload(payload):
             != future_train_view_fraction):
         errors.append('Ordered future training contract does not match model configuration')
     if (scope not in FINETUNE_SCOPE_CHOICES[1:] or (scope == 'music_reading' and not continuous)
-            or (scope == 'intent_only' and intent == 'off')):
+            or (scope == 'intent_only' and intent == 'off')
+            or (scope == 'levare_selection' and not model_fields.get('levare_action_selection'))
+            or (scope in PHRASE_SCOPES and not model_fields.get('levare_phrase_codes'))):
         errors.append('Invalid Composer v2 fine-tuning scope')
     if isinstance(config,dict):
         if config.get('attention_normalization', 'off') not in ('off', 'qk_rms_v1'):
@@ -177,9 +234,8 @@ def inspect_payload(payload):
             value=config.get(key,2)
             if not isinstance(value,int) or isinstance(value,bool) or value<1:
                 errors.append('Invalid encoder depth: '+key)
-        from .intensity import POLICY as CURVE_POLICY
         curve_policy=config.get('intensity_policy','off')
-        if curve_policy not in ('off',CURVE_POLICY) or (curve_policy!='off' and config.get('sequence_policy')!='continuous_events_v1'):
+        if curve_policy not in ('off',*CURVE_POLICIES) or (curve_policy!='off' and config.get('sequence_policy')!='continuous_events_v1'):
             errors.append('强度曲线配置与连续事件合同不匹配')
         from .onset_policy import POLICY as ONSET_POLICY
         onset_policy = config.get('onset_readout_policy','off')
@@ -229,6 +285,7 @@ def inspect_payload(payload):
         training_contract=payload.get("training_contract") or {},
         training_capabilities=dict(musical_relation_policy=relation_policy, musical_relation_fraction=relation_fraction,
             intent_policy=intent, hand_plan_policy=plan,
+            levare_phrase_writer=phrase_writer,
             spatial_policy=spatial,
             future_configuration_policy=future_policy, future_configuration_weight=future_weight,
             future_configuration_train_view_fraction=future_train_view_fraction, finetune_scope=scope),
@@ -241,10 +298,11 @@ def inspect_payload(payload):
         condition_contract=capabilities_contract,
         sequence_policy=model_fields.get('sequence_policy','window_v1'),
         generation_capabilities=dict(component_sequence=True,fine_note_strength=False,local_onset_guidance=False,
-            phrase_intent=intent == intent_policy.POLICY,
+            levare_review=family == 'levare_v1', phrase_intent=family == 'levare_v1' or intent == intent_policy.POLICY,
+            levare_phrase_codes=phrase_selector,
             local_writing_condition=future_policy in AUDIO_WRITING_POLICIES,
             motion_and_entry_condition=future_policy in MOTION_WRITING_POLICIES,
-            intensity_curve=model_fields.get('intensity_policy','off')=='rate_curve_v1',
+            intensity_curve=model_fields.get('intensity_policy','off') in CURVE_POLICIES,
             onset_readout=model_fields.get('onset_readout_policy','off')=='phase_audio_v1',
             rhythm_structure=model_fields.get('structure_policy','off')!='off',
             music_context=model_fields.get('music_context_policy','off')!='off',

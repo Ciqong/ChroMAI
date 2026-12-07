@@ -8,6 +8,12 @@ from typing import Any
 from maichart.generation.music_plan import MUSIC_STRUCTURE_V3_PROFILE, PLAN_DIM
 
 
+COMPOSER_V2_FAMILY = "chart_composer_v2"
+LEVARE_V1_FAMILY = "levare_v1"
+COMPOSER_V2_SCHEMAS = {
+    COMPOSER_V2_FAMILY: "maichart-composer-v2-checkpoint-v1",
+    LEVARE_V1_FAMILY: "maichart-levare-v1-checkpoint-v1",
+}
 EVENT_CHECKPOINT_SCHEMA = "maichart-event-generator-checkpoint-v1"
 STREAM_CHECKPOINT_SCHEMA = "maichart-chart-stream-checkpoint-v1"
 COMPOSER_CHECKPOINT_SCHEMAS = {
@@ -43,7 +49,8 @@ class ModelFamily(Enum):
     LEGACY_FRAME_V2 = "legacy_frame_v2"
     CHART_STREAM_V1 = "chart_stream_v1"
     CHART_COMPOSER_V1 = "chart_composer_v1"
-    CHART_COMPOSER_V2 = "chart_composer_v2"
+    CHART_COMPOSER_V2 = COMPOSER_V2_FAMILY
+    LEVARE_V1 = LEVARE_V1_FAMILY
     # Deprecated compatibility alias. Capability is determined from checkpoint
     # contents, never from a separate "extended" family label.
     EVENT_CTX_V1_EXTENDED = "event_ctx_v1"
@@ -51,12 +58,15 @@ class ModelFamily(Enum):
 
 def checkpoint_capabilities(checkpoint_data: dict[str, Any]) -> dict[str, Any]:
     """Derive generation capabilities from the checkpoint's declared schema."""
-    if checkpoint_data.get('schema') == 'maichart-composer-v2-checkpoint-v1':
-        valid = checkpoint_data.get('family') == 'chart_composer_v2'
-        return dict(model_family='chart_composer_v2', valid=valid,
-                    errors=[] if valid else ['Composer v2 checkpoint family mismatch'],
-                    fine_note_strength=False, local_onset_guidance=False,
-                    structured_event_generation=True)
+    for family, schema in COMPOSER_V2_SCHEMAS.items():
+        if checkpoint_data.get('schema') == schema:
+            valid = checkpoint_data.get('family') == family
+            return dict(model_family=family, valid=valid,
+                        errors=[] if valid else [f'{family} checkpoint family mismatch'],
+                        fine_note_strength=False, local_onset_guidance=False,
+                        conflict_detection=False, conflict_repair=False,
+                        structured_event_generation=valid,
+                        levare_review=valid and family == LEVARE_V1_FAMILY)
     if checkpoint_data.get('schema') in COMPOSER_CHECKPOINT_SCHEMAS:
         schema = checkpoint_data.get('schema')
         valid = (schema == 'maichart-chart-composer-checkpoint-v2'
@@ -311,7 +321,7 @@ class FeatureSupport:
             "rhythm_bias": False,
             "fine_note_strength": False,
             "local_onset_guidance": False,
-            "structured_event_generation": model_family is ModelFamily.CHART_COMPOSER_V1,
+            "structured_event_generation": model_family in {ModelFamily.CHART_COMPOSER_V1, ModelFamily.LEVARE_V1},
         }
 
 

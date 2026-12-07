@@ -177,7 +177,7 @@ async function v2CurveLoadMedia(){
     v2Curve.mediaBusy=source.audio;button.disabled=true;
     const backend=await api('/api/status');if(!backend.training_capabilities?.composer_v2_editor_media)throw new Error('音频定位需要新版后台，请在方便时重启WebUI；不会影响训练模型。');
     v2Curve.mediaBusy=source.audio;button.disabled=true;status.textContent='正在准备波形与频谱（仅CPU，复用波形缓存）…';
-    const result=await api('/api/composer-v2/media',{model_family:'chart_composer_v2',audio:source.audio,cache_dir:valueOrDefault('#v2GenerateCacheDir','cache/chart_composer_v2')});
+    const result=await api('/api/composer-v2/media',{model_family:currentGenerationFamily(),audio:source.audio,cache_dir:valueOrDefault('#v2GenerateCacheDir','cache/chart_composer_v2')});
     const audio=element('#v2CurveAudio');audio.pause();audio.src=`/api/intensity/audio?id=${encodeURIComponent(result.task_id)}`;audio.playbackRate=Number(valueOrDefault('#v2CurvePlaybackRate',1));
     while(serial===v2Curve.mediaSerial){
       const task=await api(`/api/task?id=${encodeURIComponent(result.task_id)}`);
@@ -197,8 +197,11 @@ async function v2CurveLoadMedia(){
 async function v2CurvePredict(){
   if(v2Curve.busy)return;
   try{
-    const payload=composerV2GenerationPayload({omitCurve:true});if(!payload.checkpoint||!payload.audio)throw new Error('请先选择模型和音频。');
+    if (!valueOrDefault('#checkpointPath', '').trim() || !valueOrDefault('#audioPath', '').trim())
+      throw new Error('请先选择模型和音频。');
     const status=await api('/api/status');if(!status.training_capabilities?.composer_v2_intensity_curve)throw new Error('当前后台未加载新版曲线，请重启WebUI后再使用。');
+    await ensureComposerV2GenerationCheckpoint();
+    const payload = composerV2GenerationPayload({omitCurve:true});
     if((payload.tempo_octave_policy || payload.downbeat_alignment) && !status.training_capabilities?.composer_v2_timing_calibration)throw new Error('可选半／倍速与强拍对齐校准需要更新后的WebUI后台，请在方便时重启后台后再预测曲线。');
     v2Curve.busy=true;element('#v2CurvePredict').disabled=true;v2CurveStatus('正在预测曲线…');
     const source=v2CurveSource(),result=await api('/api/composer-v2/curve',payload);

@@ -59,6 +59,7 @@ class DiskSpatialHistory(nn.Module):
     def __init__(self, codec, width):
         super().__init__()
         self.codec = codec
+        self.register_buffer('history_links', torch.tensor([0, 0, 1, 2]), persistent=False)
         self.tap_id = codec.ids.get('N:tap', -1)
         self.timing_only_ids = frozenset(i for i,t in enumerate(codec.tokens)
             if t.startswith('NUM:') or t in ('[AT]', '[PHASE]', '[END_EVENT]'))
@@ -109,7 +110,12 @@ class DiskSpatialHistory(nn.Module):
             saved = state[name] = storage
         saved[:, start:length] = value
 
-    def scan(self, ids, beats, visible, *, start=0, state=None):
+    def history_step(self, inputs, state, start, position=None):
+        ids, beats, visible = inputs
+        frame = self.scan(ids, beats, visible, start=start, state=state, position=position)
+        return self.features(frame, beats)
+
+    def scan(self, ids, beats, visible, *, start=0, state=None, position=None):
         """Return observations after each input token. Labels never enter here."""
         batch, length = ids.shape
         if start:
@@ -125,7 +131,9 @@ class DiskSpatialHistory(nn.Module):
         (region_before, open_before, fence_before, hidden_before, tap_before, other_before,
          phase_before, previous_kind) = prior.unbind(-1)
         region_code, kind, pad, phase = self.token_fields[ids].unbind(-1)
-        position = torch.arange(start + 1, start + length + 1, device=ids.device)
+        local = torch.arange(1, length + 1, device=ids.device)
+        if position is None:
+            position = local + start
         region = torch.maximum(_prefix_max(region_code), region_before[:, None])
         observing = region.eq(1) | region.eq(3)
         opened = _latest(ids.eq(self.codec.at_id), position, open_before)
@@ -165,9 +173,9 @@ class DiskSpatialHistory(nn.Module):
         # Three synthetic indices hold the previous suffix's complete events.
         # A hidden completed event remains in sequence as an unknown observation.
         initial = ids.new_full((batch,), _HISTORY_SIZE)
-        indices = position + _HISTORY_SIZE - start
+        indices = local + _HISTORY_SIZE
         last = _prefix_max(torch.where(complete, indices, initial[:, None]))
-        links = torch.cat((ids.new_tensor((0, 0, 1, 2)).expand(batch, -1), _previous(last, initial)), dim=1)
+        links = torch.cat((self.history_links.expand(batch, -1), _previous(last, initial)), dim=1)
         older = links.gather(1, last)
         selected = torch.stack((last, older, links.gather(1, older)), dim=-1).flatten(1)
 

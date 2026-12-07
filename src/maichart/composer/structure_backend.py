@@ -1,4 +1,4 @@
-"""Optional Beat This! raw beat/downbeat logits (50 Hz), never downloads implicitly."""
+"""Optional Beat This! raw beat/downbeat logits (50 Hz)."""
 from __future__ import annotations
 import hashlib
 import importlib.util
@@ -78,12 +78,18 @@ def clear_backend_identity_cache():
         _identity_generation+=1
 
 
-def backend_identity(requested,*,refresh=False):
+def backend_identity(requested,*,refresh=False, recover_timing=False):
     """Freeze analyzer identity for a run; refresh only at run boundaries.
 
     Cache hits perform no package discovery, weight stat, path resolution or
     JSON hashing. Return a copy so callers cannot mutate the pinned identity.
     """
+    if recover_timing and requested == 'auto':
+        try:
+            current = backend_identity(requested, refresh=refresh)
+        except OSError as error:
+            return {'name': 'native_multicycle_v1', 'fallback': f'无法读取 Beat This 权重：{error}'}
+        return _recover_timing_backend(current)
     global _identity_generation
     key=(requested,os.environ.get('MAICHART_BEAT_THIS_CHECKPOINT'),os.environ.get('TORCH_HOME'))
     with _identity_lock:
@@ -94,6 +100,32 @@ def backend_identity(requested,*,refresh=False):
         if old is not None and current!=old:_identity_generation+=1
         _identities[key]=current
         return dict(current)
+
+
+def _recover_timing_backend(identity):
+    from .beat_this_setup import CHECKPOINT_SHA256, restore_checkpoint
+    if os.environ.get('MAICHART_BEAT_THIS_CHECKPOINT'):
+        return identity
+    problem = identity.get('fallback', '')
+    if identity['name'] == 'beat_this_raw_logits_v1':
+        if identity['checkpoint_sha256'] == CHECKPOINT_SHA256:
+            return identity
+        problem = '默认 Beat This 权重校验失败'
+    elif not problem.startswith('local checkpoint does not exist:'):
+        return identity
+    try:
+        from beat_this.inference import Audio2Frames  # Verify imports before downloading.
+    except (ImportError, OSError, RuntimeError) as error:
+        repair = {'status': 'failed', 'reason': f'Beat This 无法导入：{error}'}
+    else:
+        repair = restore_checkpoint(checkpoint_path())
+    if repair['status'] in ('ready', 'restored'):
+        try:
+            return {**backend_identity('auto', refresh=True), 'beat_this_recovery': repair}
+        except OSError as error:
+            repair = {'status': 'failed', 'reason': str(error)}
+    identity = {'name': 'native_multicycle_v1', 'fallback': problem}
+    return {**identity, 'beat_this_recovery': repair}
 
 
 def _discover_backend_identity(requested,*,force_hash=False):
